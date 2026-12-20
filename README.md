@@ -12,7 +12,7 @@ A maintained fork of Xeno, fixed and improved by **debug.lol**.
 
 **sUNC (new):** [View test result](https://sunc.rubis.app/?scrap=FcFomVeTtUgawTFr&key=Ul9V7M6tFGsa0AkekomqSthyCrB4vQ9E)
 
-**sUNC (previous):** [View test result](https://sunc.rubis.app/?scrap=TOa3NsqqkbLuSaNG&key=hgLkcXzASNtCH40vOMkaEZIPMakSoTo9)
+
 
 ### UNC Test
 
@@ -22,7 +22,7 @@ A maintained fork of Xeno, fixed and improved by **debug.lol**.
 
 ## Community
 
-Join the Discord: https://discord.gg/Wg2B5xFcfB
+Join the Discord: https://discord.gg/29YVbr2eSd
 
 ---
 
