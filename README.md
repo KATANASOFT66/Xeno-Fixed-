@@ -38,7 +38,7 @@ A maintained fork of Xeno, fixed and improved by **debug.lol** and **lol018319**
 ## Notes
 
 - Keep credits to **Rizve** (original source), **debug.lol** (fixes), and **lol018319** (project starter).
-- Please don't repost UNC screenshots without credit.
+- Please don't repost aaa with no Credits (if you are respectful).
 - If you're pulling the repo, consider dropping a star.
 
 **Happy skidding.**
