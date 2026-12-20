@@ -4,25 +4,23 @@
 
 # Xeno — Fixed
 
-*Fixed and improved by **debug.lol AND lol018319(the project starter)** — original source by **Rizve**.*
+*A maintained fork of Xeno. Original source by **Rizve**; fixes and improvements by **debug.lol** and **lol018319** (project starter).*
 
 <img src="https://img.shields.io/badge/Xeno-Fork-4D6BFE?style=flat-square&logo=roblox&logoColor=white" />
-<img src="https://img.shields.io/badge/Fixed%20by-debug.lol and lol018319-1f1f1f?style=flat-square&logo=github&logoColor=white" />
-
+<img src="https://img.shields.io/badge/Fixed%20by-debug.lol%20%26%20lol018319-1f1f1f?style=flat-square&logo=github&logoColor=white" />
 <img src="https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square&logo=discord&logoColor=white" />
 
 </div>
 
 ---
 
-A maintained fork of Xeno, fixed and improved by **debug.lol**.
+A maintained fork of Xeno, fixed and improved by **debug.lol** and **lol018319**.
 
 > Original source by **Rizve**.  
-> Fixes and improvements by **debug.lol**.  
-
+> Fixes and improvements by **debug.lol** and **lol018319**.
 
 > [!WARNING]
-> You are most likely going to be banned since this is Might be detected by Byfron. Use an alt account while running Xeno. Use the repository to understand what's happening and how it works. I am not liable for any bans. This project is not under the ANY license.
+> This project may be detected by Byfron/Hyperion and **you will likely be banned**. Use an alt account. This repository is provided for educational and reference purposes only — to understand how it works and what it does. The maintainers are not liable for any bans. **No license is granted**; all rights are reserved by the original author and contributors.
 
 ---
 
@@ -32,15 +30,14 @@ A maintained fork of Xeno, fixed and improved by **debug.lol**.
 
 ### UNC Test
 
-![UNC Test Screenshot](<img width="1021" height="505" alt="image" src="https://github.com/user-attachments/assets/4993405b-0f38-42de-b60e-fac93197a034" />
-)
+![UNC Test Screenshot](https://github.com/user-attachments/assets/4993405b-0f38-42de-b60e-fac93197a034)
 
-
+---
 
 ## Notes
 
-- Keep credits to **Rizve** (original source) and **debug.lol** (fixes).
-- Please don't post UNC screenshots without credit.
-- If you're pulling the repo, drop a star.
+- Keep credits to **Rizve** (original source), **debug.lol** (fixes), and **lol018319** (project starter).
+- Please don't repost UNC screenshots without credit.
+- If you're pulling the repo, consider dropping a star.
 
 **Happy skidding.**
