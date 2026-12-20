@@ -22,7 +22,7 @@ A maintained fork of Xeno, fixed and improved by **debug.lol**.
 
 ## Community
 
-Join the Discord: https://discord.gg/29YVbr2eSd
+Join the Discord: https://discord.gg/29YVbr2eSd //idk just for fun ig?
 
 ---
 
