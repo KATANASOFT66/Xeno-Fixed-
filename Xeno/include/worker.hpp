@@ -102,6 +102,10 @@ namespace offsets {
     constexpr std::uint64_t ProtoSizeP = 0xB4;    
     constexpr std::uint64_t ProtoUserdata = 0x70; 
     constexpr std::uint64_t ClosureProto = 0x18;  
+    constexpr std::uint64_t ClosureDebugName = 0x18; 
+    constexpr std::uint64_t ClosureCont = 0x20;      
+    constexpr std::uint64_t ClosureFunction = 0x28;  
+    constexpr std::uint64_t ClosureCUpvalues = 0x30; 
     constexpr std::uint32_t TValueFunctionTag = 7;
     constexpr std::uint64_t MaxCapabilities = 0x3FFFFFFFFFFFFFFFull;
 
@@ -110,6 +114,7 @@ namespace offsets {
     constexpr std::uint64_t LuaGlobal = 0x20;        
     constexpr std::uint64_t TableLsizenode = 0x4;    
     constexpr std::uint64_t TableMetatable = 0x10;   
+    constexpr std::uint64_t TableTmcache = 0x7;      
     constexpr std::uint64_t TableNodes = 0x20;       
     constexpr std::uint64_t TStringLen = 0x14;       
     constexpr std::uint64_t TStringData = 0x18;      

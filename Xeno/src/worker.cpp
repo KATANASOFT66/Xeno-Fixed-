@@ -1037,7 +1037,7 @@ static Luau::CompileOptions make_compile_options(bool resolveHttpGet = true)
     static const char* commonGlobals[] = { "Game", "Workspace", "game", "plugin", "script", "shared", "workspace", "_G", "_ENV", nullptr };
     Luau::CompileOptions options;
     options.debugLevel = 1;
-    options.optimizationLevel = 1;
+    options.optimizationLevel = 2;
     options.mutableGlobals = commonGlobals;
     options.vectorLib = "Vector3";
     options.vectorCtor = "new";
@@ -1821,24 +1821,25 @@ static size_t miscSharedMetatableBase(HANDLE handle, std::uintptr_t state, std::
     if (g_sharedMetatables)
         return g_sharedMetatables;
     const std::uintptr_t gt = miscRead<std::uintptr_t>(handle, state + offsets::LuaGt);
-    const std::uintptr_t stringLib = miscBridgeValue(handle, gt, "string", offsets::TagTable);
-    if (!stringLib)
-        return 0;
-    auto isBase = [&](size_t base) {
+    const std::uintptr_t stringLib = gt ? miscBridgeValue(handle, gt, "string", offsets::TagTable) : 0;
+    auto slotIsMetatable = [&](size_t base, bool requireStringIndex) {
         const std::uintptr_t candidate = miscRead<std::uintptr_t>(handle, global + base + 8ull * offsets::TagString);
         if (!miscIsTable(handle, candidate))
             return false;
         uint32_t tag = 0;
         const std::uintptr_t node = miscBridgeNode(handle, candidate, "__index", &tag);
-        return node && tag == offsets::TagTable &&
-            miscRead<std::uintptr_t>(handle, node + g_tvalueValueOff) == stringLib;
+        if (!node)
+            return false;
+        if (tag == offsets::TagTable)
+            return !requireStringIndex || stringLib == 0 || miscRead<std::uintptr_t>(handle, node + g_tvalueValueOff) == stringLib;
+        return tag == offsets::TValueFunctionTag && !requireStringIndex;
     };
-    if (isBase(offsets::GlobalMetatables)) {
+    if (slotIsMetatable(offsets::GlobalMetatables, true) || slotIsMetatable(offsets::GlobalMetatables, false)) {
         g_sharedMetatables = offsets::GlobalMetatables;
         return g_sharedMetatables;
     }
     for (size_t base = 0x80; base <= 0x800; base += 8) {
-        if (isBase(base)) {
+        if (slotIsMetatable(base, true) || slotIsMetatable(base, false)) {
             g_sharedMetatables = base;
             return g_sharedMetatables;
         }
@@ -3232,6 +3233,181 @@ static bool miscWriteProtoClosure(HANDLE handle, std::uintptr_t shell, std::uint
     return true;
 }
 
+struct MiscClosureState
+{
+    bool isC = false;
+    int nups = 0;
+    int allocated = 0;
+    uint8_t preload = 0;
+    uint8_t stacksize = 0;
+    std::uintptr_t env = 0;
+    std::uintptr_t pointer = 0;
+    std::uintptr_t cont = 0;
+    std::uintptr_t debugname = 0;
+    size_t capacity = 0;
+    std::vector<uint8_t> upvalues;
+};
+
+static constexpr size_t MiscMaximumUpvalues = 200;
+
+static MiscClosureState miscReadClosureState(HANDLE handle, std::uintptr_t closure, int logicalNups = -1)
+{
+    if (!miscValidPtr(closure) || (closure & 7) || miscRead<uint8_t>(handle, closure) != offsets::TValueFunctionTag)
+        throw std::runtime_error("hookfunction: function expected");
+
+    MiscClosureState state;
+    const uint8_t isC = miscRead<uint8_t>(handle, closure + offsets::ClosureIsC);
+    const uint8_t count = miscRead<uint8_t>(handle, closure + offsets::ClosureNupvalues);
+    if (isC > 1 || count > MiscMaximumUpvalues)
+        throw std::runtime_error("hookfunction: invalid closure header");
+    state.isC = isC != 0;
+    state.nups = count;
+    state.allocated = count;
+    const size_t base = state.isC ? offsets::ClosureCUpvalues : offsets::ClosureUpvalues;
+    state.capacity = base + size_t(count) * g_tvalueSize;
+    state.preload = miscRead<uint8_t>(handle, closure + offsets::ClosurePreload);
+    state.stacksize = miscRead<uint8_t>(handle, closure + offsets::ClosureStackSize);
+    state.env = miscRead<std::uintptr_t>(handle, closure + offsets::ClosureEnv);
+    state.pointer = miscRead<std::uintptr_t>(handle, closure + (state.isC ? offsets::ClosureFunction : offsets::ClosureProto));
+    if (!miscValidPtr(state.pointer))
+        throw std::runtime_error("hookfunction: function has no code");
+
+    if (state.isC) {
+        if (logicalNups >= 0) {
+            if (logicalNups > count)
+                throw std::runtime_error("hookfunction: upvalue count exceeds allocation");
+            state.nups = logicalNups;
+        }
+        state.cont = miscRead<std::uintptr_t>(handle, closure + offsets::ClosureCont);
+        state.cont = (closure + offsets::ClosureCont) - state.cont;
+        state.debugname = miscRead<std::uintptr_t>(handle, closure + offsets::ClosureDebugName);
+    } else {
+        const uint8_t nups = miscRead<uint8_t>(handle, state.pointer + offsets::ProtoNups);
+        if (nups > count)
+            throw std::runtime_error("hookfunction: invalid prototype upvalue count");
+        state.nups = nups;
+    }
+
+    state.upvalues.resize(size_t(state.nups) * g_tvalueSize);
+    if (!state.upvalues.empty() &&
+        !miscReadBytes(handle, closure + base, state.upvalues.data(), state.upvalues.size()))
+        throw std::runtime_error("hookfunction: could not read upvalues");
+    return state;
+}
+
+static bool miscWriteClosureState(HANDLE handle, std::uintptr_t closure, const MiscClosureState& state, size_t capacity)
+{
+    const size_t first = offsets::ClosureStackSize;
+    const size_t base = state.isC ? offsets::ClosureCUpvalues : offsets::ClosureUpvalues;
+    if (state.nups < 0 || capacity < base || (capacity - base) % g_tvalueSize ||
+        (capacity - base) / g_tvalueSize > MiscMaximumUpvalues ||
+        state.upvalues.size() != size_t(state.nups) * g_tvalueSize ||
+        state.upvalues.size() > capacity - base)
+        return false;
+
+    std::vector<uint8_t> bytes(capacity - first);
+    if (!miscReadBytes(handle, closure + first, bytes.data(), bytes.size()))
+        return false;
+    const std::vector<uint8_t> original = bytes;
+    std::fill(bytes.begin() + (base - first), bytes.end(), uint8_t{ 0 });
+    const auto put = [&](size_t offset, const void* source, size_t length) {
+        if (offset < first || offset + length > capacity)
+            return false;
+        std::memcpy(bytes.data() + (offset - first), source, length);
+        return true;
+    };
+
+    const uint8_t isC = state.isC ? 1 : 0;
+    const uint8_t allocated = static_cast<uint8_t>((capacity - base) / g_tvalueSize);
+    if (!put(offsets::ClosureIsC, &isC, 1) ||
+        !put(offsets::ClosureNupvalues, &allocated, 1) ||
+        !put(offsets::ClosurePreload, &state.preload, 1) ||
+        !put(offsets::ClosureStackSize, &state.stacksize, 1) ||
+        !put(offsets::ClosureEnv, &state.env, sizeof(state.env)))
+        return false;
+
+    if (state.isC) {
+        const std::uintptr_t cont = (closure + offsets::ClosureCont) - state.cont;
+        if (!put(offsets::ClosureFunction, &state.pointer, sizeof(state.pointer)) ||
+            !put(offsets::ClosureCont, &cont, sizeof(cont)) ||
+            !put(offsets::ClosureDebugName, &state.debugname, sizeof(state.debugname)))
+            return false;
+    } else if (!put(offsets::ClosureProto, &state.pointer, sizeof(state.pointer))) {
+        return false;
+    }
+
+    if (!state.upvalues.empty())
+        std::memcpy(bytes.data() + (base - first), state.upvalues.data(), state.upvalues.size());
+    if (!miscWriteBytes(handle, closure + first, bytes.data(), bytes.size())) {
+        miscWriteBytes(handle, closure + first, original.data(), original.size());
+        return false;
+    }
+    return true;
+}
+
+static int miscBridgeInt(HANDLE handle, std::uintptr_t table, const char* key, int fallback)
+{
+    double value = 0;
+    if (!miscBridgeNumber(handle, table, key, value) || !std::isfinite(value) || std::floor(value) != value ||
+        value < -1 || value > double(MiscMaximumUpvalues))
+        return fallback;
+    return static_cast<int>(value);
+}
+
+static void miscApplyHook(HANDLE handle, std::uintptr_t state, std::uintptr_t target, std::uintptr_t hook,
+    std::uintptr_t shell, int targetNups, int hookNups, int& targetNupsOut, int& slotNupsOut)
+{
+    MiscGcPause paused(handle, state);
+    if (target == hook || target == shell || hook == shell)
+        throw std::runtime_error("hookfunction: target, hook and backup must be different functions");
+
+    const MiscClosureState targetState = miscReadClosureState(handle, target, targetNups);
+    const MiscClosureState hookState = miscReadClosureState(handle, hook, hookNups);
+    const MiscClosureState slotState = miscReadClosureState(handle, shell);
+    const size_t targetCapacity = targetState.capacity;
+    const size_t hookNeed = (hookState.isC ? offsets::ClosureCUpvalues : offsets::ClosureUpvalues) + hookState.upvalues.size();
+    if (hookNeed > targetCapacity)
+        throw std::runtime_error("hookfunction: hook has more upvalues than the target can hold");
+    if (slotState.isC || slotState.capacity < offsets::ClosureUpvalues + g_tvalueSize)
+        throw std::runtime_error("hookfunction: invalid backup shell (isC=" + std::to_string(slotState.isC ? 1 : 0) +
+            ", allocated=" + std::to_string(slotState.allocated) + ", nups=" + std::to_string(slotState.nups) +
+            ", capacity=" + std::to_string(slotState.capacity) + ")");
+    const size_t slotCapacity = slotState.capacity;
+    const size_t originalNeed = (targetState.isC ? offsets::ClosureCUpvalues : offsets::ClosureUpvalues) + targetState.upvalues.size();
+    if (originalNeed > slotCapacity)
+        throw std::runtime_error("hookfunction: original exceeds backup byte capacity");
+
+    const size_t first = offsets::ClosureStackSize;
+    std::vector<uint8_t> targetBytes(targetCapacity - first);
+    std::vector<uint8_t> shellBytes(slotCapacity - first);
+    if (!miscReadBytes(handle, target + first, targetBytes.data(), targetBytes.size()) ||
+        !miscReadBytes(handle, shell + first, shellBytes.data(), shellBytes.size()))
+        throw std::runtime_error("hookfunction: could not save state before write");
+
+    if (!miscWriteClosureState(handle, shell, targetState, slotCapacity) ||
+        !miscWriteClosureState(handle, target, hookState, targetCapacity)) {
+        miscWriteBytes(handle, target + first, targetBytes.data(), targetBytes.size());
+        miscWriteBytes(handle, shell + first, shellBytes.data(), shellBytes.size());
+        throw std::runtime_error("hookfunction: write failed");
+    }
+
+    targetNupsOut = hookState.nups;
+    slotNupsOut = targetState.nups;
+}
+
+static int miscRestoreClosure(HANDLE handle, std::uintptr_t state, std::uintptr_t target, std::uintptr_t source,
+    int targetNups, int sourceNups)
+{
+    MiscGcPause paused(handle, state);
+    const MiscClosureState current = miscReadClosureState(handle, target, targetNups);
+    const MiscClosureState original = miscReadClosureState(handle, source, sourceNups);
+    if (!original.pointer)
+        throw std::runtime_error("restorefunction: the saved closure has no code");
+    if (!miscWriteClosureState(handle, target, original, current.capacity))
+        throw std::runtime_error("restorefunction: write failed");
+    return original.nups;
+}
+
 std::string RBXClient::HandleMiscRequest(const std::string& operation, const std::string& payload) const
 {
     const std::uintptr_t state = GetLuaStateForInstance();
@@ -3389,16 +3565,18 @@ std::string RBXClient::HandleMiscRequest(const std::string& operation, const std
             throw std::runtime_error("setrawmetatable: invalid target");
 
         if (targetTag == offsets::TagTable) {
-            throw std::runtime_error("setrawmetatable: tables are handled in Lua");
+            if (!miscIsTable(handle, target))
+                throw std::runtime_error("setrawmetatable: invalid table");
+            if (!write_memory<std::uintptr_t>(target + offsets::TableMetatable, metatable, handle))
+                throw std::runtime_error("setrawmetatable: write failed");
+            write_memory<uint8_t>(target + offsets::TableTmcache, uint8_t{ 0 }, handle);
         } else if (targetTag == offsets::TagUserdata) {
             const std::uintptr_t field = target + offsets::UdataMetatableField;
             const std::uintptr_t oldStored = miscRead<std::uintptr_t>(handle, field);
-            
-            
-            std::uintptr_t encoded = metatable + field;
-            if (oldStored && !miscIsTable(handle, oldStored - field)) {
-                if (miscIsTable(handle, field - oldStored))
-                    encoded = field - metatable;
+            std::uintptr_t encoded = field - metatable;
+            if (oldStored) {
+                if (miscIsTable(handle, oldStored - field))
+                    encoded = metatable + field;
                 else if (miscIsTable(handle, oldStored))
                     encoded = metatable;
             }
@@ -3410,7 +3588,8 @@ std::string RBXClient::HandleMiscRequest(const std::string& operation, const std
                 throw std::runtime_error("setrawmetatable: global state unavailable");
             const size_t base = miscSharedMetatableBase(handle, state, global);
             if (!base || targetTag >= 0x40)
-                throw std::runtime_error("setrawmetatable: shared metatables unavailable");
+                throw std::runtime_error("setrawmetatable: shared metatables unavailable (tag=" + std::to_string(targetTag) +
+                    ", base=" + std::to_string(base) + ")");
             if (!write_memory<std::uintptr_t>(global + base + 8ull * targetTag, metatable, handle))
                 throw std::runtime_error("setrawmetatable: write failed");
         }
@@ -3730,6 +3909,50 @@ std::string RBXClient::HandleMiscRequest(const std::string& operation, const std
             return output < static_cast<size_t>(capacity);
         });
         return std::to_string(output);
+    }
+
+    if (operation == "hookfunction" || operation == "restorefunction") {
+        if (!miscValidId(payload))
+            throw std::runtime_error(operation + ": invalid request id");
+        const std::uintptr_t pending = pendingTable(operation == "hookfunction" ? "hook_pending" : "restore_pending");
+        const std::uintptr_t request = miscBridgeValue(handle, pending, payload, offsets::TagTable);
+        if (!miscIsTable(handle, request))
+            throw std::runtime_error(operation + ": pending entry not found");
+        if (!miscWriteNumber(handle, request, "status", 3.0))
+            throw std::runtime_error(operation + ": could not claim request");
+        try {
+            if (operation == "hookfunction") {
+                const std::uintptr_t target = miscBridgeValue(handle, request, "target", offsets::TValueFunctionTag);
+                const std::uintptr_t hook = miscBridgeValue(handle, request, "hook", offsets::TValueFunctionTag);
+                const std::uintptr_t shell = miscBridgeValue(handle, request, "shell", offsets::TValueFunctionTag);
+                if (!target || !hook || !shell)
+                    throw std::runtime_error("hookfunction: function expected");
+                int nups1 = 0;
+                int nups2 = 0;
+                miscApplyHook(handle, state, target, hook, shell,
+                    miscBridgeInt(handle, request, "target_nups", -1),
+                    miscBridgeInt(handle, request, "hook_nups", -1), nups1, nups2);
+                if (!miscWriteNumber(handle, request, "nups1", double(nups1)) ||
+                    !miscWriteNumber(handle, request, "nups2", double(nups2)) ||
+                    !miscWriteNumber(handle, request, "status", 1.0))
+                    throw std::runtime_error("hookfunction: could not publish the result");
+            } else {
+                const std::uintptr_t target = miscBridgeValue(handle, request, "target", offsets::TValueFunctionTag);
+                const std::uintptr_t source = miscBridgeValue(handle, request, "source", offsets::TValueFunctionTag);
+                if (!target || !source)
+                    throw std::runtime_error("restorefunction: function expected");
+                const int nups = miscRestoreClosure(handle, state, target, source,
+                    miscBridgeInt(handle, request, "target_nups", -1),
+                    miscBridgeInt(handle, request, "source_nups", -1));
+                if (!miscWriteNumber(handle, request, "nups1", double(nups)) ||
+                    !miscWriteNumber(handle, request, "status", 1.0))
+                    throw std::runtime_error("restorefunction: could not publish the result");
+            }
+            return "1";
+        } catch (...) {
+            miscWriteNumber(handle, request, "status", 4.0);
+            throw;
+        }
     }
 
     if (operation == "getthreadidentity" || operation == "setthreadidentity") {

@@ -1,5 +1,7 @@
 
 
+--!optimize 1
+
 local XENO_UNIQUE = "%XENO_UNIQUE_ID%"
 
 print("a")
@@ -60,6 +62,40 @@ local cachedMethods = setmetatable({}, { __mode = "k" })
 local ncMeta = setmetatable({}, { __mode = "k" })
 local executorThreads = setmetatable({}, { __mode = "k" })
 local executorClosures = setmetatable({}, { __mode = "k" })
+local hook_names = setmetatable({}, { __mode = "k" })
+local hook_original_env = setmetatable({}, { __mode = "k" })
+
+local nc_pcall = pcall
+local nc_pack = table.pack
+local nc_unpack = table.unpack
+local nc_error = error
+
+local function nc_template()
+	return function(...)
+		return getfenv(1).__xeno_nc(...)
+	end
+end
+
+local function nc_dispatch(record)
+	return function(...)
+		local results = nc_pack(nc_pcall(record.target, ...))
+		if not results[1] then
+			nc_error(results[2], 0)
+		end
+		return nc_unpack(results, 2, results.n)
+	end
+end
+
+local rawGetfenv = getfenv
+function Xeno.getfenv(target, ...)
+	if type(target) == "function" and hook_original_env[target] ~= nil then
+		return hook_original_env[target]
+	end
+	if type(target) == "number" and target >= 1 then
+		return rawGetfenv(target + 1, ...)
+	end
+	return rawGetfenv(target, ...)
+end
 
 
 
@@ -277,9 +313,9 @@ local function nextBridgeId()
 	local count = bridgeIdCounter
 	return string.format("%08x-%s-%04x-%s-%012x",
 		(count * 2654435761) % 0x100000000,
-		bridgeIdSeed:sub(9, 12),
+		string.sub(bridgeIdSeed, 9, 12),
 		(count * 40503) % 0x10000,
-		bridgeIdSeed:sub(19, 22),
+		string.sub(bridgeIdSeed, 19, 22),
 		count % 0xffffffffffff)
 end
 
@@ -590,7 +626,7 @@ function Bridge:loadstring(source, chunkName)
 		local clock = tick()
 		while task.wait() do
 			local required = nil
-			if coreModule.Name:sub(1, 8) == "XENOEXEC" then
+			if string.sub(coreModule.Name, 1, 8) == "XENOEXEC" then
 				pcall(function()
 					required = _require(coreModule)
 				end)
@@ -2431,11 +2467,11 @@ end
 
 function Xeno.islclosure(func)
 	assert(type(func) == "function", "invalid argument #1 to 'islclosure' (function expected, got " .. type(func) .. ") ", 2)
-	return debug.info(func, "s") ~= "[C]"
+	return not ncMeta[func] and debug.info(func, "s") ~= "[C]"
 end
 function Xeno.iscclosure(func)
 	assert(type(func) == "function", "invalid argument #1 to 'iscclosure' (function expected, got " .. type(func) .. ") ", 2)
-	return debug.info(func, "s") == "[C]"
+	return ncMeta[func] ~= nil or debug.info(func, "s") == "[C]"
 end
 function Xeno.newlclosure(func)
 	assert(type(func) == "function", "invalid argument #1 to 'newlclosure' (function expected, got " .. type(func) .. ") ", 2)
@@ -2443,14 +2479,19 @@ function Xeno.newlclosure(func)
 		return func(...)
 	end
 end
-function Xeno.newcclosure(func)
+function Xeno.newcclosure(func, name)
 	assert(type(func) == "function", "invalid argument #1 to 'newcclosure' (function expected, got " .. type(func) .. ") ", 2)
-	local wrapper = coroutine.wrap(function(...)
-		while true do
-			coroutine.yield(func(...))
-		end
-	end)
-	ncMeta[wrapper] = true
+	if ncMeta[func] then
+		return func
+	end
+	local record = { target = func, name = type(name) == "string" and name or "" }
+	local wrapper = nc_template()
+	setfenv(wrapper, {
+		getfenv = rawGetfenv,
+		__xeno_nc = nc_dispatch(record),
+	})
+	ncMeta[wrapper] = record
+	executorClosures[wrapper] = true
 	return wrapper
 end
 
@@ -2492,6 +2533,8 @@ Xeno.upvalue_pending = {}
 Xeno.constants_pending = {}
 Xeno.slot_pending = {}
 Xeno.proto_pending = {}
+Xeno.hook_pending = {}
+Xeno.restore_pending = {}
 
 
 
@@ -2523,6 +2566,8 @@ local miscBridgeRoot = {
 	constants_pending = Xeno.constants_pending,
 	slot_pending = Xeno.slot_pending,
 	proto_pending = Xeno.proto_pending,
+	hook_pending = Xeno.hook_pending,
+	restore_pending = Xeno.restore_pending,
 	registry_ref = {},
 	renv_ref = Xeno.renv_ref,
 	readonly_probe = { writable = {}, frozen = table.freeze({}) },
@@ -2548,9 +2593,10 @@ end
 
 local function requestMiscAsync(operation, id, request)
 	if coroutine.isyieldable() then
-		local ok = pcall(miscRequest, operation, id)
+		local ok, err = pcall(miscRequest, operation, id)
 		if not ok then
 			request.queued = 1
+			request.message = tostring(err)
 		end
 		return ok
 	end
@@ -3341,17 +3387,6 @@ function Xeno.getscripthash(instance)
 	return sha384(bytecode)
 end
 
-function Xeno.hookfunction(func, rep)
-	local env = getfenv(debug.info(2, 'f'))
-	for i, v in pairs(env) do
-		if v == func then
-			env[i] = rep
-			return rep
-		end
-	end
-end
-Xeno.replaceclosure = Xeno.hookfunction
-
 
 
 local hidden_gui
@@ -3458,10 +3493,15 @@ local function debug_info_options(target, options, ...)
 		return debugInfo(target + 1, options, ...)
 	end
 	if not ncMeta[target] then
+		local hooked_name = type(target) == "function" and hook_names[target] or nil
+		if hooked_name ~= nil and options == "n" then
+			return hooked_name
+		end
 		return debugInfo(target, options, ...)
 	end
 
 	options = options or "sln"
+	local meta = ncMeta[target]
 	local output = {}
 	local count = 0
 	for index = 1, #options do
@@ -3474,7 +3514,7 @@ local function debug_info_options(target, options, ...)
 			output[count] = -1
 		elseif option == "n" then
 			count += 1
-			output[count] = ""
+			output[count] = type(meta) == "table" and meta.name or ""
 		elseif option == "f" then
 			count += 1
 			output[count] = target
@@ -3500,7 +3540,8 @@ local function debug_getinfo(target)
 
 	local line, source, name, nparams, isvararg
 	if isFunction and ncMeta[target] then
-		line, source, name = -1, "[C]", ""
+		local meta = ncMeta[target]
+		line, source, name = -1, "[C]", (type(meta) == "table" and meta.name or "")
 		nparams, isvararg = 0, false
 	else
 		line = debugInfo(level, "l")
@@ -3592,7 +3633,7 @@ local function debug_getconstants(fn)
 	if ok then
 		local count = tonumber(body)
 		if not count or count < 0 or count % 1 ~= 0 or count > capacity then
-			ok, body = false, "debug.getconstants: invalid bridge response (" .. tostring(body):sub(1, 48) .. ")"
+			ok, body = false, "debug.getconstants: invalid bridge response (" .. string.sub(tostring(body), 1, 48) .. ")"
 		else
 			result = table.create(count)
 			for index = 1, count do
@@ -3667,7 +3708,7 @@ end
 local proto_keep = setmetatable({}, { __mode = "k" })
 
 local function make_clone_shell(...)
-        u1, u2, u3, u4, u5, u6, u7, u8, u9, u10,
+    local u1, u2, u3, u4, u5, u6, u7, u8, u9, u10,
         u11, u12, u13, u14, u15, u16, u17, u18, u19, u20,
         u21, u22, u23, u24, u25, u26, u27, u28, u29, u30,
         u31, u32, u33, u34, u35, u36, u37, u38, u39, u40,
@@ -3721,7 +3762,7 @@ local function proto_count(fn, context)
 	end
 
 	local count = tonumber(body)
-	assert(count and count >= 0, "debug." .. context .. ": invalid bridge response (" .. tostring(body):sub(1, 48) .. ")")
+	assert(count and count >= 0, "debug." .. context .. ": invalid bridge response (" .. string.sub(tostring(body), 1, 48) .. ")")
 	return count
 end
 
@@ -3802,6 +3843,113 @@ local function debug_getproto(fn, index, activated)
 
 	executorClosures[shell] = true
 	return shell
+end
+
+local hook_keep = setmetatable({}, { __mode = "k" })
+local hook_history = setmetatable({}, { __mode = "k" })
+local closure_nups = setmetatable({}, { __mode = "k" })
+
+local function hook_once(target, hook)
+	local id = nextBridgeId()
+	local lease
+	if coroutine.isyieldable() then
+		lease = gc_freeze()
+	end
+	local shell = make_clone_shell()
+	local request = {
+		target = target,
+		hook = hook,
+		shell = shell,
+		target_nups = closure_nups[target] or -1,
+		hook_nups = closure_nups[hook] or -1,
+		status = 0,
+		nups1 = 0,
+		nups2 = 0,
+	}
+	Xeno.hook_pending[id] = request
+	requestMiscAsync("hookfunction", id, request)
+	local finished = awaitMiscRequest(request, 30)
+	Xeno.hook_pending[id] = nil
+	if lease then
+		gc_thaw(lease)
+	end
+	if not finished or request.status ~= 1 then
+		return nil, request.message
+	end
+	closure_nups[target] = request.nups1
+	closure_nups[shell] = request.nups2
+	return shell
+end
+
+function Xeno.hookfunction(target, hook)
+	assert(type(target) == "function", "invalid argument #1 to 'hookfunction' (function expected, got " .. type(target) .. ") ", 2)
+	assert(type(hook) == "function", "invalid argument #2 to 'hookfunction' (function expected, got " .. type(hook) .. ") ", 2)
+	if target == hook then
+		return target
+	end
+	if hook_names[target] == nil then
+		local okName, originalName = pcall(debugInfo, target, "n")
+		hook_names[target] = okName and type(originalName) == "string" and originalName or ""
+	end
+	if hook_original_env[target] == nil then
+		local okEnv, originalEnv = pcall(rawGetfenv, target)
+		if okEnv and type(originalEnv) == "table" then
+			hook_original_env[target] = originalEnv
+		end
+	end
+	local original = hook_history[target]
+	if original ~= nil then
+		local shell, message = hook_once(target, hook)
+		assert(shell, message or "hookfunction: failed")
+		hook_keep[target] = { hook, original }
+		return original
+	end
+	local shell, message = hook_once(target, hook)
+	if shell == nil then
+		shell, message = hook_once(target, Xeno.newcclosure(hook))
+	end
+	assert(shell, message or "hookfunction: failed")
+	hook_history[target] = shell
+	hook_keep[target] = { hook, shell }
+	return shell
+end
+Xeno.replaceclosure = Xeno.hookfunction
+
+function Xeno.restorefunction(target)
+	assert(type(target) == "function", "invalid argument #1 to 'restorefunction' (function expected, got " .. type(target) .. ") ", 2)
+	local original = hook_history[target]
+	if original == nil then
+		return false
+	end
+	local id = nextBridgeId()
+	local lease
+	if coroutine.isyieldable() then
+		lease = gc_freeze()
+	end
+	local request = {
+		target = target,
+		source = original,
+		target_nups = closure_nups[target] or -1,
+		source_nups = closure_nups[original] or -1,
+		status = 0,
+		nups1 = 0,
+	}
+	Xeno.restore_pending[id] = request
+	requestMiscAsync("restorefunction", id, request)
+	local finished = awaitMiscRequest(request, 30)
+	Xeno.restore_pending[id] = nil
+	if lease then
+		gc_thaw(lease)
+	end
+	if not finished or request.status ~= 1 then
+		return false
+	end
+	closure_nups[target] = request.nups1
+	hook_history[target] = nil
+	hook_keep[target] = { original }
+	hook_names[target] = nil
+	hook_original_env[target] = nil
+	return true
 end
 
 local function debug_getupvalue(fn, index)
@@ -3944,14 +4092,11 @@ end
 
 function Xeno.setrawmetatable(object, metatable)
 	assert(type(metatable) == "table", "setrawmetatable: table expected for metatable")
-	local object_type = type(object)
-
-	if object_type == "table" then
+	if type(object) == "table" then
 		local current = Xeno.getrawmetatable(object)
 		local had_protection = false
 		local protection = nil
 		local current_frozen = false
-
 		if type(current) == "table" then
 			protection = rawget(current, "__metatable")
 			had_protection = protection ~= nil
@@ -3963,14 +4108,11 @@ function Xeno.setrawmetatable(object, metatable)
 				rawset(current, "__metatable", nil)
 			end
 		end
-
 		local target_frozen = Xeno.isreadonly(object)
 		if target_frozen then
 			Xeno.setreadonly(object, false)
 		end
-
 		local ok, err = pcall(setmetatable, object, metatable)
-
 		if target_frozen then
 			Xeno.setreadonly(object, true)
 		end
@@ -3980,13 +4122,11 @@ function Xeno.setrawmetatable(object, metatable)
 				Xeno.setreadonly(current, true)
 			end
 		end
-
 		if not ok then
 			error(err, 2)
 		end
 		return object
 	end
-
 	local id = nextBridgeId()
 	Xeno.rawmt_set_pending[id] = { target = object, metatable = metatable }
 	local ok, result = pcall(miscRequest, "setrawmetatable", id)
@@ -4560,7 +4700,7 @@ local function listen(coreModule)
 	
 	local retryWait = 0.1
 	while task.wait(retryWait) do
-		if coreModule.Name:sub(1, 8) ~= "XENOEXEC" then
+		if string.sub(coreModule.Name, 1, 8) ~= "XENOEXEC" then
 			continue
 		end
 		local execution_table
