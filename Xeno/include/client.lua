@@ -2527,6 +2527,7 @@ Xeno.cache_ref = {}
 Xeno.renv_ref = {}
 Xeno.namecall_pending = {}
 Xeno.thread_script_pending = {}
+Xeno.senv_pending = {}
 Xeno.loadstring_pending = {}
 Xeno.bytecode_pending = {}
 Xeno.upvalue_pending = {}
@@ -2560,6 +2561,7 @@ local miscBridgeRoot = {
 	cache_ref = Xeno.cache_ref,
 	namecall_pending = Xeno.namecall_pending,
 	thread_script_pending = Xeno.thread_script_pending,
+	senv_pending = Xeno.senv_pending,
 	loadstring_pending = Xeno.loadstring_pending,
 	bytecode_pending = Xeno.bytecode_pending,
 	upvalue_pending = Xeno.upvalue_pending,
@@ -3170,22 +3172,44 @@ function Xeno.checkcaller()
 	return origin == __xrenv or origin == sharedGlobals
 end
 
+local senv_cache = setmetatable({}, { __mode = "k" })
+
 function Xeno.getsenv(script_instance)
-	local env = getfenv(debug.info(2, 'f'))
-	return setmetatable({
+	assert(typeof(script_instance) == "Instance",
+		"invalid argument #1 to 'getsenv' (Instance expected, got " .. typeof(script_instance) .. ")")
+	local class_name = script_instance.ClassName
+	assert(class_name == "LocalScript" or class_name == "Script" or class_name == "ModuleScript",
+		"invalid argument #1 to 'getsenv' (LocalScript, Script, or ModuleScript expected, got " .. class_name .. ")")
+
+	local cached = senv_cache[script_instance]
+	if cached and not (script_instance:IsA("BaseScript") and script_instance.Enabled == false) then
+		return cached
+	end
+	senv_cache[script_instance] = nil
+
+	local id = nextBridgeId()
+	local request = {
 		script = script_instance,
-	}, {
-		__index = function(self, index)
-			return env[index] or rawget(self, index)
-		end,
-		__newindex = function(self, index, value)
-			xpcall(function()
-				env[index] = value
-			end, function()
-				rawset(self, index, value)
-			end)
-		end,
-	})
+		environment = {},
+	}
+	Xeno.senv_pending[id] = request
+	local ok, result = pcall(enqueueMiscRequest, "getsenv", id)
+	local environment = request.environment
+	if ok and result == "1" and type(environment) == "table" then
+		senv_cache[script_instance] = environment
+	end
+	Xeno.senv_pending[id] = nil
+
+	if not ok then
+		error(result, 2)
+	end
+	if result ~= "1" then
+		error("getsenv: the script is not currently running", 2)
+	end
+	if type(environment) ~= "table" then
+		error("getsenv: the script environment could not be delivered", 2)
+	end
+	return environment
 end
 
 local sha384_k_hi = {

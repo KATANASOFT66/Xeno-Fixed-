@@ -1037,7 +1037,7 @@ static Luau::CompileOptions make_compile_options(bool resolveHttpGet = true)
     static const char* commonGlobals[] = { "Game", "Workspace", "game", "plugin", "script", "shared", "workspace", "_G", "_ENV", nullptr };
     Luau::CompileOptions options;
     options.debugLevel = 1;
-    options.optimizationLevel = 2;
+    options.optimizationLevel = 1;
     options.mutableGlobals = commonGlobals;
     options.vectorLib = "Vector3";
     options.vectorCtor = "new";
@@ -3165,6 +3165,53 @@ static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& vis
     }
 }
 
+static std::uintptr_t miscScanScriptEnvironment(HANDLE handle, std::uintptr_t state, std::uintptr_t script)
+{
+    const std::uintptr_t global = miscRead<std::uintptr_t>(handle, state + offsets::LuaGlobal);
+    if (!miscValidPtr(global))
+        return 0;
+    std::uintptr_t found = 0;
+    try {
+        miscWalkLiveObjects(handle, state, [&](std::uintptr_t live, std::uint32_t tag) {
+            if (tag != offsets::TagThread)
+                return true;
+            if (miscRead<std::uintptr_t>(handle, live + offsets::LuaGlobal) != global)
+                return true;
+            const std::uintptr_t extra = miscRead<std::uintptr_t>(handle, live + offsets::LuaUserdata);
+            if (!miscValidPtr(extra) || miscRead<std::uintptr_t>(handle, extra + offsets::ExtraScript) != script)
+                return true;
+            const std::uintptr_t reference = miscRead<std::uintptr_t>(handle, extra + offsets::ExtraScriptRef);
+            const std::uintptr_t environment = miscRead<std::uintptr_t>(handle, live + offsets::LuaGt);
+            if (!miscValidPtr(reference) || miscRead<int32_t>(handle, reference + offsets::RefUses) <= 0 ||
+                !miscIsTable(handle, environment))
+                return true;
+            found = environment;
+            return false;
+        });
+        if (found)
+            return found;
+        std::unordered_set<std::uintptr_t> inspected;
+        inspected.reserve(1024);
+        miscWalkLiveObjects(handle, state, [&](std::uintptr_t live, std::uint32_t tag) {
+            if (tag != offsets::TValueFunctionTag)
+                return true;
+            const std::uintptr_t environment = miscRead<std::uintptr_t>(handle, live + offsets::ClosureEnv);
+            if (!miscIsTable(handle, environment) || !inspected.insert(environment).second)
+                return true;
+            const std::uintptr_t userdata = miscBridgeValue(handle, environment, "script", offsets::TagUserdata);
+            if (!miscValidPtr(userdata) || miscRead<uint8_t>(handle, userdata) != offsets::TagUserdata)
+                return true;
+            if (miscRead<std::uintptr_t>(handle, userdata + 0x10) != script)
+                return true;
+            found = environment;
+            return false;
+        });
+    } catch (...) {
+        return found;
+    }
+    return found;
+}
+
 static bool miscIsLiveProto(HANDLE handle, std::uintptr_t candidate)
 {
     return miscValidPtr(candidate) && miscRead<uint8_t>(handle, candidate) == offsets::TagProto;
@@ -3468,6 +3515,32 @@ std::string RBXClient::HandleMiscRequest(const std::string& operation, const std
             throw std::runtime_error("getrenv: main-thread globals unavailable");
         if (!write_memory<std::uintptr_t>(slot + g_tvalueValueOff, environment, handle))
             throw std::runtime_error("getrenv: environment delivery failed");
+        return "1";
+    }
+
+    if (operation == "getsenv") {
+        if (!miscValidId(payload))
+            throw std::runtime_error("getsenv: invalid request id");
+        const std::uintptr_t pending = pendingTable("senv_pending");
+        const std::uintptr_t request = miscBridgeValue(handle, pending, payload, offsets::TagTable);
+        if (!miscIsTable(handle, request))
+            throw std::runtime_error("getsenv: pending entry not found");
+        const std::uintptr_t userdata = miscBridgeValue(handle, request, "script", offsets::TagUserdata);
+        if (!miscValidPtr(userdata) || miscRead<uint8_t>(handle, userdata) != offsets::TagUserdata)
+            throw std::runtime_error("getsenv: invalid script userdata");
+        const std::uintptr_t script = miscRead<std::uintptr_t>(handle, userdata + 0x10);
+        if (!miscValidPtr(script))
+            throw std::runtime_error("getsenv: invalid script Instance");
+        uint32_t environmentTag = 0;
+        const std::uintptr_t slot = miscBridgeNode(handle, request, "environment", &environmentTag);
+        if (!slot || environmentTag != offsets::TagTable)
+            throw std::runtime_error("getsenv: environment slot unavailable");
+        const std::uintptr_t environment = miscScanScriptEnvironment(handle, state, script);
+        if (!environment)
+            return "0";
+        if (!write_memory<std::uintptr_t>(slot + g_tvalueValueOff, environment, handle) ||
+            !write_memory<uint32_t>(slot + g_tvalueValueOff + g_tvalueTagOff, offsets::TagTable, handle))
+            throw std::runtime_error("getsenv: environment delivery failed");
         return "1";
     }
 
