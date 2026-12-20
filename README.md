@@ -30,7 +30,7 @@ A maintained fork of Xeno, fixed and improved by **debug.lol**.
 
 **sUNC (new):** [View test result](https://sunc.rubis.app/?scrap=FcFomVeTtUgawTFr&key=Ul9V7M6tFGsa0AkekomqSthyCrB4vQ9E)
 
-
+<img src="https://sunc.io/sunc-full.png" alt="sUNC" width="200" />
 
 ### UNC Test
 
