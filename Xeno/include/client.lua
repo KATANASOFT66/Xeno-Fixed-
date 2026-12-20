@@ -707,25 +707,6 @@ function Bridge:rconsole(_type, content)
 	return result ~= nil
 end
 
-function Bridge:getscriptbytecode(instance)
-	local objectValue = Instance.new("ObjectValue", objectPointerContainer)
-	objectValue.Name = nextBridgeId()
-	objectValue.Value = instance
-
-	local result = self:InternalRequest({
-		['c'] = "btc",
-		['cn'] = objectValue.Name,
-		['pid'] = tostring(ProcessID)
-	})
-
-	objectValue:Destroy()
-
-	if result then
-		return result
-	end
-	return ''
-end
-
 function Bridge:queue_on_teleport(_type, source)
 	if _type == "s" then
 		local result = self:InternalRequest({
@@ -2450,19 +2431,11 @@ end
 
 function Xeno.islclosure(func)
 	assert(type(func) == "function", "invalid argument #1 to 'islclosure' (function expected, got " .. type(func) .. ") ", 2)
-	local success = pcall(function()
-		return setfenv(func, getfenv(func))
-	end)
-	return success
+	return debug.info(func, "s") ~= "[C]"
 end
 function Xeno.iscclosure(func)
 	assert(type(func) == "function", "invalid argument #1 to 'iscclosure' (function expected, got " .. type(func) .. ") ", 2)
-	for i, v in originalFunctions do
-		if func == v then
-			return true
-		end
-	end
-	return not Xeno.islclosure(func)
+	return debug.info(func, "s") == "[C]"
 end
 function Xeno.newlclosure(func)
 	assert(type(func) == "function", "invalid argument #1 to 'newlclosure' (function expected, got " .. type(func) .. ") ", 2)
@@ -2562,49 +2535,6 @@ pcall(rawset, getfenv(0), "__xeno_misc", miscBridgeRoot)
 
 
 miscRequest = function(operation, payload)
-	if type(rawHttpRequestInternal) == "function" and type(rawHttpStart) == "function" then
-		local body = rawHttpJSONEncode(HttpService, {
-			['c'] = "misc",
-			['op'] = operation,
-			['p'] = payload,
-			['pid'] = tostring(ProcessID),
-		})
-		local handle = rawHttpRequestInternal(HttpService, {
-			Url = Bridge.serverUrl .. "/send",
-			Body = body,
-			Method = "POST",
-			Headers = { ["Content-Type"] = "application/json" },
-		})
-		local done, success, response = false, false, nil
-		rawHttpStart(handle, function(ok, result)
-			success = ok
-			response = result
-			done = true
-		end)
-		local deadline = os.clock() + 120
-		while not done and os.clock() < deadline do
-			task.wait()
-		end
-		if not done then
-			error(operation .. ": request timed out", 2)
-		end
-		if type(response) ~= "table" then
-			error(operation .. ": invalid bridge response", 2)
-		end
-		local statusCode = tonumber(response.StatusCode)
-		if not success or statusCode ~= 200 then
-			local message = response.Body
-			if type(message) == "string" and message:sub(1, 1) == "{" then
-				local okDecode, decoded = pcall(rawHttpJSONDecode, HttpService, message)
-				if okDecode and type(decoded) == "table" and decoded.error then
-					message = decoded.error
-				end
-			end
-			error(type(message) == "string" and message ~= "" and message or (operation .. ": bridge failed"), 2)
-		end
-		return response.Body or ""
-	end
-
 	return Bridge:InternalRequest({
 		['c'] = "misc",
 		['op'] = operation,
@@ -2616,7 +2546,14 @@ end
 
 
 
-local function fireMiscAsync(operation, id)
+local function requestMiscAsync(operation, id, request)
+	if coroutine.isyieldable() then
+		local ok = pcall(miscRequest, operation, id)
+		if not ok then
+			request.queued = 1
+		end
+		return ok
+	end
 	if type(rawHttpRequestInternal) ~= "function" then
 		local okRequest, requestFn = pcall(function() return HttpService.RequestInternal end)
 		if okRequest and type(requestFn) == "function" then
@@ -2624,6 +2561,7 @@ local function fireMiscAsync(operation, id)
 		end
 	end
 	if type(rawHttpRequestInternal) ~= "function" then
+		request.queued = 1
 		return false
 	end
 	local body = '{"c":"misc","op":"' .. operation .. '","p":"' .. id .. '","pid":"' .. tostring(ProcessID) .. '"}'
@@ -2634,6 +2572,7 @@ local function fireMiscAsync(operation, id)
 		Headers = { ["Content-Type"] = "application/json" },
 	})
 	if not ok or not handle then
+		request.queued = 1
 		return false
 	end
 	if type(rawHttpStart) ~= "function" then
@@ -2643,9 +2582,14 @@ local function fireMiscAsync(operation, id)
 		end
 	end
 	if type(rawHttpStart) ~= "function" then
+		request.queued = 1
 		return false
 	end
-	return (pcall(rawHttpStart, handle, function() end))
+	local fired = pcall(rawHttpStart, handle, function() end)
+	if not fired then
+		request.queued = 1
+	end
+	return fired
 end
 
 local function awaitMiscRequest(entry, budget)
@@ -2698,12 +2642,7 @@ function Xeno.getscriptfromthread(thread)
 	}
 	Xeno.thread_script_pending[id] = request
 	local operation = coroutine.isyieldable() and "getscriptfromthread" or "getscriptfromthread_async"
-	local fired = fireMiscAsync(operation, id)
-	if not fired then
-		
-		
-		request.queued = 1
-	end
+	requestMiscAsync(operation, id, request)
 	local finished = awaitMiscRequest(request, 5)
 	Xeno.thread_script_pending[id] = nil
 	if not finished then
@@ -2762,10 +2701,7 @@ function Xeno.getnamecallmethod()
 		count = 0,
 	}
 	Xeno.namecall_pending[id] = request
-	local fired = fireMiscAsync("namecall_method_async", id)
-	if not fired then
-		request.queued = 1
-	end
+	requestMiscAsync("namecall_method_async", id, request)
 	local finished = awaitMiscRequest(request, 5)
 	Xeno.namecall_pending[id] = nil
 	if not finished or request.status ~= 1 then
@@ -4428,10 +4364,7 @@ local function freezeMetatableNoYield(t)
 	local id = nextBridgeId()
 	local request = { target = t, status = 0 }
 	Xeno.readonly_freeze_pending[id] = request
-	local fired = fireMiscAsync("setreadonly_freeze_async", id)
-	
-	
-	
+	local fired = requestMiscAsync("setreadonly_freeze_async", id, request)
 	local deadline = os.clock() + 0.5
 	while fired and (request.status == 0 or request.status == 3) and os.clock() < deadline do end
 	Xeno.readonly_freeze_pending[id] = nil
