@@ -4,7 +4,7 @@
 
 # Xeno — Fixed
 
-*Fixed and improved by **debug.lol** — original source by **Rizve**.*
+*Fixed and improved by **debug.lol AND lol018319(the project starter)** — original source by **Rizve**.*
 
 <img src="https://img.shields.io/badge/Xeno-Fork-4D6BFE?style=flat-square&logo=roblox&logoColor=white" />
 <img src="https://img.shields.io/badge/Fixed%20by-debug.lol-1f1f1f?style=flat-square&logo=github&logoColor=white" />
