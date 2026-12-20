@@ -19,10 +19,10 @@ A maintained fork of Xeno, fixed and improved by **debug.lol**.
 
 > Original source by **Rizve**.  
 > Fixes and improvements by **debug.lol**.  
-> Help with the fixes from **DeepSeek**.
+
 
 > [!WARNING]
-> You are most likely going to be banned since this is detected by Byfron. Use an alt account while running Xeno. Use the repository to understand what's happening and how it works. I am not liable for any bans. This project is not under the ANY license.
+> You are most likely going to be banned since this is Might be detected by Byfron. Use an alt account while running Xeno. Use the repository to understand what's happening and how it works. I am not liable for any bans. This project is not under the ANY license.
 
 ---
 
