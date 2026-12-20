@@ -2321,7 +2321,7 @@ local function konst_call(konstantType: string, scriptPath: Script | ModuleScrip
 	local success: boolean, bytecode: string = pcall(Xeno.getscriptbytecode, scriptPath)
 
 	if (not success) then
-		return `
+		return `-- Failed to get script bytecode, error:\n\n--[[\n{bytecode}\n--]]`
 	end
 
 	local time_elapsed = os.clock() - last_call
@@ -2339,7 +2339,7 @@ local function konst_call(konstantType: string, scriptPath: Script | ModuleScrip
 	last_call = os.clock()
 
 	if (httpResult.StatusCode ~= 200) then
-		return `
+		return `-- Error occured while requesting the API, error:\n\n--[[\n{httpResult.Body}\n--]]`
 	else
 		return httpResult.Body
 	end
