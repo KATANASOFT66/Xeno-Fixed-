@@ -1,4 +1,22 @@
+<div align="center">
+
+<img src="XENO_ICON_URL" alt="Xeno" width="96" />
+
 # Xeno — Fixed
+
+*Fixed and improved by **debug.lol** — original source by **Rizve**.*
+
+<img src="https://img.shields.io/badge/Xeno-Fork-4D6BFE?style=flat-square&logo=roblox&logoColor=white" />
+<img src="https://img.shields.io/badge/Fixed%20by-debug.lol-1f1f1f?style=flat-square&logo=github&logoColor=white" />
+
+<img src="https://img.shields.io/badge/sUNC-Tested-f5c518?style=flat-square&logo=checkmarx&logoColor=black" />
+<img src="https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square&logo=discord&logoColor=white" />
+
+<img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" />
+
+</div>
+
+---
 
 A maintained fork of Xeno, fixed and improved by **debug.lol**.
 
