@@ -26,7 +26,7 @@ const ROOT = __dirname;
 // Directories that are never deployed.
 const IGNORED_DIRS = new Set([
   '.git', '.vs', '.vscode', 'build', 'obj', 'bin', 'node_modules',
-  'vcpkg_installed', 'Backup', '__pycache__',
+  'vcpkg_installed', 'Backup', '__pycache__', 'MiscTest', 'XenoTestUI',
 ]);
 
 // Extensions that are deployed (everything else is skipped).
