@@ -32,7 +32,8 @@ A maintained fork of Xeno, fixed and improved by **debug.lol**.
 
 ### UNC Test
 
-![UNC Test Screenshot](https://media.discordapp.net/attachments/1392913504465321994/1408653542365069392/image.png?ex=68aa8658&is=68a934d8&hm=87e819df180d218e311357278af7ffff2c46eb4796a9a02089ded9ee3e8c64df&=&width=1845&height=418)
+![UNC Test Screenshot](<img width="1021" height="505" alt="image" src="https://github.com/user-attachments/assets/4993405b-0f38-42de-b60e-fac93197a034" />
+)
 
 
 
