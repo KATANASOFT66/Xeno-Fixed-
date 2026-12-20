@@ -3065,7 +3065,7 @@ static bool miscPageBounds(const MiscLuaPage& page, size_t& start, size_t& finis
 }
 
 template <typename Visit>
-static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& visit)
+static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& visit, bool tolerant = false)
 {
     MiscGcPause paused(handle, state);
     constexpr size_t maximumPages = 65536;
@@ -3096,7 +3096,11 @@ static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& vis
         while (page)
         {
             if (!pointer(page) || visited.size() >= maximumPages || !chain.insert(page).second)
+            {
+                if (tolerant)
+                    break;
                 throw std::runtime_error("gc: invalid or cyclic GC page list " + std::to_string(list));
+            }
             if (!visited.insert(page).second)
                 break;
             MiscLuaPage header{};
@@ -3105,7 +3109,11 @@ static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& vis
             for (int attempt = 0; attempt < 3; ++attempt)
             {
                 if (!miscReadBytes(handle, page, &header, sizeof(header)))
+                {
+                    if (tolerant)
+                        break;
                     throw std::runtime_error("gc: could not read GC page header");
+                }
                 if (miscPageBounds(header, start, finish))
                 {
                     valid = true;
@@ -3114,19 +3122,31 @@ static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& vis
                 Sleep(1);
             }
             if (!valid)
+            {
+                if (tolerant)
+                    break;
                 throw std::runtime_error("gc: invalid GC page header");
+            }
             std::uintptr_t data = page + sizeof(MiscLuaPage);
             if (header.flags == 1)
             {
                 const std::uintptr_t split = miscRead<std::uintptr_t>(handle, data);
                 if (!pointer(split))
+                {
+                    if (tolerant)
+                        break;
                     throw std::runtime_error("gc: split page data pointer unavailable");
+                }
                 data = split;
             }
             start -= sizeof(MiscLuaPage);
             finish -= sizeof(MiscLuaPage);
             if (!pointer(data) || finish > 0x7fffffffffffULL - data)
+            {
+                if (tolerant)
+                    break;
                 throw std::runtime_error("gc: page data outside the address space");
+            }
             const auto inspect = [&](const uint8_t* object, std::uintptr_t address) {
                 const uint8_t tag = object[0];
                 if (!tag || (object[0] & 0xb) == ((white ^ 3) & 3))
@@ -3140,7 +3160,11 @@ static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& vis
                 {
                     std::array<uint8_t, 3> object{};
                     if (!miscReadBytes(handle, data + position, object.data(), object.size()))
+                    {
+                        if (tolerant)
+                            break;
                         throw std::runtime_error("gc: object header unavailable");
+                    }
                     if (!inspect(object.data(), data + position))
                         return;
                 }
@@ -3153,7 +3177,11 @@ static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& vis
                     const size_t count = (std::min)(perRead, (finish - position) / block);
                     snapshot.resize(count * block);
                     if (!miscReadBytes(handle, data + position, snapshot.data(), snapshot.size()))
+                    {
+                        if (tolerant)
+                            break;
                         throw std::runtime_error("gc: page contents unavailable");
+                    }
                     for (size_t offset = 0; offset < snapshot.size(); offset += block)
                         if (!inspect(snapshot.data() + offset, data + position + offset))
                             return;
@@ -3171,8 +3199,13 @@ static std::uintptr_t miscScanScriptEnvironment(HANDLE handle, std::uintptr_t st
     if (!miscValidPtr(global))
         return 0;
     std::uintptr_t found = 0;
+    size_t threadHits = 0;
+    std::array<size_t, 16> tagCounts{};
+    std::string threadDetails;
     try {
         miscWalkLiveObjects(handle, state, [&](std::uintptr_t live, std::uint32_t tag) {
+            if (tag < tagCounts.size())
+                ++tagCounts[tag];
             if (tag != offsets::TagThread)
                 return true;
             if (miscRead<std::uintptr_t>(handle, live + offsets::LuaGlobal) != global)
@@ -3180,18 +3213,27 @@ static std::uintptr_t miscScanScriptEnvironment(HANDLE handle, std::uintptr_t st
             const std::uintptr_t extra = miscRead<std::uintptr_t>(handle, live + offsets::LuaUserdata);
             if (!miscValidPtr(extra) || miscRead<std::uintptr_t>(handle, extra + offsets::ExtraScript) != script)
                 return true;
+            ++threadHits;
             const std::uintptr_t reference = miscRead<std::uintptr_t>(handle, extra + offsets::ExtraScriptRef);
             const std::uintptr_t environment = miscRead<std::uintptr_t>(handle, live + offsets::LuaGt);
-            if (!miscValidPtr(reference) || miscRead<int32_t>(handle, reference + offsets::RefUses) <= 0 ||
-                !miscIsTable(handle, environment))
+            const int32_t uses = miscValidPtr(reference) ? miscRead<int32_t>(handle, reference + offsets::RefUses) : -1;
+            const uint8_t envTag = miscValidPtr(environment) ? miscRead<uint8_t>(handle, environment) : 0;
+            if (threadDetails.size() < 512)
+                threadDetails += " {uses=" + std::to_string(uses) + " env=0x" +
+                    [&] { std::ostringstream s; s << std::hex << environment; return s.str(); }() +
+                    " envTag=" + std::to_string(envTag) + "}";
+            if (!miscValidPtr(reference) || uses <= 0 || !miscIsTable(handle, environment))
                 return true;
             found = environment;
             return false;
-        });
-        if (found)
-            return found;
-        std::unordered_set<std::uintptr_t> inspected;
-        inspected.reserve(1024);
+        }, true);
+    } catch (...) {
+    }
+    if (found)
+        return found;
+    std::unordered_set<std::uintptr_t> inspected;
+    inspected.reserve(1024);
+    try {
         miscWalkLiveObjects(handle, state, [&](std::uintptr_t live, std::uint32_t tag) {
             if (tag != offsets::TValueFunctionTag)
                 return true;
@@ -3205,10 +3247,13 @@ static std::uintptr_t miscScanScriptEnvironment(HANDLE handle, std::uintptr_t st
                 return true;
             found = environment;
             return false;
-        });
+        }, true);
     } catch (...) {
-        return found;
     }
+    std::cerr << "[getsenv] " << (found ? "found via closure" : "no environment") << " script 0x" << std::hex << script << std::dec
+              << " threadHits=" << threadHits << threadDetails
+              << " threads=" << tagCounts[offsets::TagThread] << " functions=" << tagCounts[offsets::TValueFunctionTag]
+              << " tables=" << tagCounts[offsets::TagTable] << " closureEnvs=" << inspected.size() << "\n";
     return found;
 }
 

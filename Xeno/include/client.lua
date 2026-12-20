@@ -64,6 +64,8 @@ local executorThreads = setmetatable({}, { __mode = "k" })
 local executorClosures = setmetatable({}, { __mode = "k" })
 local hook_names = setmetatable({}, { __mode = "k" })
 local hook_original_env = setmetatable({}, { __mode = "k" })
+local identityWorker = nil
+local enqueueMiscRequest
 
 local nc_pcall = pcall
 local nc_pack = table.pack
@@ -2729,7 +2731,7 @@ end
 local namecallSequence = 0
 function Xeno.getnamecallmethod()
 	local thread = coroutine.running()
-	if thread == nil then
+	if thread == nil or thread == identityWorker then
 		return nil
 	end
 
@@ -2749,23 +2751,43 @@ function Xeno.getnamecallmethod()
 		count = 0,
 	}
 	Xeno.namecall_pending[id] = request
-	requestMiscAsync("namecall_method_async", id, request)
-	local finished = awaitMiscRequest(request, 5)
-	Xeno.namecall_pending[id] = nil
-	if not finished or request.status ~= 1 then
-		return nil
+	local ok, body
+	if coroutine.isyieldable() then
+		ok, body = pcall(enqueueMiscRequest, "namecall_method", id, 30)
+	else
+		local fired, reason = pcall(requestMiscAsync, "namecall_method_async", id, request)
+		if not fired then
+			ok, body = false, reason
+		elseif awaitMiscRequest(request, 5) and request.status == 1 then
+			ok, body = true, tostring(request.count)
+		else
+			request.retiring = true
+			task.spawn(function()
+				while request.status == 0 or request.status == 3 do
+					task.wait()
+				end
+				Xeno.namecall_pending[id] = nil
+			end)
+			ok, body = false, "getnamecallmethod: native read did not finish"
+		end
+	end
+	if not request.retiring then
+		Xeno.namecall_pending[id] = nil
+	end
+	if not ok then
+		error(body, 2)
 	end
 
-	local length = request.count
-	if type(length) ~= "number" or length <= 0 or length > 256 or length % 1 ~= 0 then
+	local length = tonumber(body)
+	if not length or length <= 0 or length > 256 or length % 1 ~= 0 then
 		return nil
 	end
 	local characters = table.create(length)
 	for index = 1, length do
 		characters[index] = buffer[index]
 	end
-	local ok, result = pcall(string.char, table.unpack(characters))
-	if ok then
+	local charOk, result = pcall(string.char, table.unpack(characters))
+	if charOk then
 		return result
 	end
 	return nil
@@ -2818,14 +2840,13 @@ end
 
 
 local identityQueue = {}
-local identityWorker = nil
-local function enqueueMiscRequest(operation, payload)
+enqueueMiscRequest = function(operation, payload, budget)
 	if coroutine.running() == identityWorker then
 		error(operation .. ": cannot be requested from the bridge worker", 3)
 	end
 	local request = { operation = operation, payload = payload, done = false }
 	table.insert(identityQueue, request)
-	local deadline = os.clock() + 125
+	local deadline = os.clock() + (budget or 125) + 5
 	while not request.done and os.clock() < deadline do
 		task.wait()
 	end
