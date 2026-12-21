@@ -44,11 +44,15 @@ pcall(rawset, gameEnv, "shared", robloxShared)
 
 
 
+local nativeLikeClosures = setmetatable({}, { __mode = "k" })
+
 do
 	local realPrint = rawget(gameEnv, "print") or print
 	local realWarn = rawget(gameEnv, "warn") or warn
 	local function envPrint(...) return realPrint(...) end
 	local function envWarn(...) return realWarn(...) end
+	nativeLikeClosures[envPrint] = true
+	nativeLikeClosures[envWarn] = true
 	rawset(gameEnv, "print", envPrint)
 	rawset(gameEnv, "warn", envWarn)
 end
@@ -951,7 +955,7 @@ function Xeno.require(moduleScript)
 		end
 	end
 
-	if moduleScript.Parent:IsA("ModuleScript") and not table.find(unlockedModules, moduleScript.Parent) then
+	if moduleScript.Parent and moduleScript.Parent:IsA("ModuleScript") and not table.find(unlockedModules, moduleScript.Parent) then
 		pcall(function()
 			local objectValue = Instance.new("ObjectValue", objectPointerContainer)
 			objectValue.Name = nextBridgeId()
@@ -2526,10 +2530,13 @@ Xeno.connections_pending = {}
 Xeno.click_pending = {}
 Xeno.replicate_pending = {}
 Xeno.cache_ref = {}
+Xeno.nilinstances_buffer = table.create(32768, false)
 Xeno.renv_ref = {}
 Xeno.namecall_pending = {}
 Xeno.thread_script_pending = {}
 Xeno.senv_pending = {}
+Xeno.gc_pending = {}
+Xeno.script_closure_pending = {}
 Xeno.loadstring_pending = {}
 Xeno.bytecode_pending = {}
 Xeno.upvalue_pending = {}
@@ -2561,9 +2568,13 @@ local miscBridgeRoot = {
 	click_pending = Xeno.click_pending,
 	replicate_pending = Xeno.replicate_pending,
 	cache_ref = Xeno.cache_ref,
+	nilinstances_ref = Xeno.nilinstances_buffer,
+	nilinstances_anchor = game,
 	namecall_pending = Xeno.namecall_pending,
 	thread_script_pending = Xeno.thread_script_pending,
 	senv_pending = Xeno.senv_pending,
+	gc_pending = Xeno.gc_pending,
+	script_closure_pending = Xeno.script_closure_pending,
 	loadstring_pending = Xeno.loadstring_pending,
 	bytecode_pending = Xeno.bytecode_pending,
 	upvalue_pending = Xeno.upvalue_pending,
@@ -2591,6 +2602,14 @@ miscRequest = function(operation, payload)
 		['pid'] = tostring(ProcessID),
 	})
 end
+
+Xeno.nilinstances_request = {
+	['c'] = "misc",
+	['op'] = "getnilinstances",
+	['p'] = "",
+	['pid'] = tostring(ProcessID),
+}
+local NILINSTANCE_LEASE = "00000000-0000-0000-0000-000000000001"
 
 
 
@@ -3139,11 +3158,31 @@ function Xeno.getscripts(include_core)
 end
 
 function Xeno.getnilinstances()
-	local result = {}
-	for _, instance in Xeno.getinstances() do
-		if instance.Parent == nil then
-			result[#result + 1] = instance
+	local buffer = Xeno.nilinstances_buffer
+	local capacity = 32768
+	local ok, body = pcall(Bridge.InternalRequest, Bridge, Xeno.nilinstances_request)
+	if not ok then
+		pcall(miscRequest, "gc_resume", NILINSTANCE_LEASE)
+		error(body, 2)
+	end
+	local okClear, result = pcall(function()
+		local count = tonumber(body)
+		if not count or count < 0 or count > capacity or count % 1 ~= 0 then
+			error("getnilinstances: invalid bridge response", 2)
 		end
+		local output = {}
+		for index = 1, count do
+			local instance = buffer[index]
+			buffer[index] = false
+			if instance.Parent == nil then
+				output[#output + 1] = instance
+			end
+		end
+		return output
+	end)
+	pcall(miscRequest, "gc_resume", NILINSTANCE_LEASE)
+	if not okClear then
+		error(result, 2)
 	end
 	return result
 end
@@ -3635,7 +3674,6 @@ local function debug_getupvalues(fn)
 
 		local id = nextBridgeId()
 		Xeno.upvalue_pending[id] = { fn = fn, result = result }
-		local lease = gc_freeze()
 		local ok, body = pcall(queuedMiscRequest, "debug_upvalues", id)
 		local values
 		if ok and body == "1" then
@@ -3645,7 +3683,6 @@ local function debug_getupvalues(fn)
 			end
 		end
 		Xeno.upvalue_pending[id] = nil
-		gc_thaw(lease)
 
 		if not ok then
 			error(body, 2)
@@ -3666,13 +3703,15 @@ end
 
 local function debug_getconstants(fn)
 	fn = upvalue_target(fn, "getconstants")
+	if ncMeta[fn] or nativeLikeClosures[fn] or Xeno.iscclosure(fn) then
+		error("debug.getconstants: C closures are not supported", 2)
+	end
 
 	local capacity = 4096
 	local buffer = table.create(capacity, false)
 	local id = nextBridgeId()
 
 	Xeno.constants_pending[id] = { fn = fn, result = buffer }
-	local lease = gc_freeze()
 	local ok, body = pcall(queuedMiscRequest, "debug_constants", id)
 	local result
 	if ok then
@@ -3687,7 +3726,6 @@ local function debug_getconstants(fn)
 		end
 	end
 	Xeno.constants_pending[id] = nil
-	gc_thaw(lease)
 	if not ok then
 		error(body, 2)
 	end
@@ -3711,7 +3749,6 @@ local function debug_slot(mode, fn, thread, index, value, occurrence)
 		named = named,
 		value = holder,
 	}
-	local lease = gc_freeze()
 	local ok, body = pcall(queuedMiscRequest, "debug_slot", id .. "\n" .. mode)
 	local delivered = result[1]
 	local stack
@@ -3727,7 +3764,6 @@ local function debug_slot(mode, fn, thread, index, value, occurrence)
 		end
 	end
 	Xeno.slot_pending[id] = nil
-	gc_thaw(lease)
 	if not ok then
 		error(body, 2)
 	end
@@ -3945,6 +3981,9 @@ function Xeno.hookfunction(target, hook)
 	local original = hook_history[target]
 	if original ~= nil then
 		local shell, message = hook_once(target, hook)
+		if shell == nil then
+			shell, message = hook_once(target, Xeno.newcclosure(hook))
+		end
 		assert(shell, message or "hookfunction: failed")
 		hook_keep[target] = { hook, original }
 		return original
@@ -4662,12 +4701,38 @@ function Xeno.mousemoveabs(x, y)
 	VirtualInputManager:SendMouseMoveEvent(x, y, _game)
 end
 
-function Xeno.getscriptclosure(s)
+function Xeno.getscriptclosure(script_instance)
+	assert(typeof(script_instance) == "Instance",
+		"invalid argument #1 to 'getscriptclosure' (Instance expected, got " .. typeof(script_instance) .. ") ")
+	local class_name = script_instance.ClassName
+	assert(class_name == "LocalScript" or class_name == "ModuleScript" or class_name == "Script" or class_name == "CoreScript",
+		"invalid argument #1 to 'getscriptclosure' (script expected, got " .. class_name .. ") ")
 	return function()
-		return table.clone(Xeno.require(s))
+		return table.clone(Xeno.require(script_instance))
 	end
 end
 Xeno.getscriptfunction = Xeno.getscriptclosure
+
+function Xeno.getgc(include_tables)
+	local capacity = 65536
+	local buffer = table.create(capacity, false)
+	local id = nextBridgeId()
+	Xeno.gc_pending[id] = { result = buffer }
+	local ok, body = pcall(miscRequest, "getgc", id .. "\n" .. (include_tables and "1" or "0"))
+	Xeno.gc_pending[id] = nil
+	if not ok then
+		error(body, 2)
+	end
+	local count = tonumber(body)
+	if not count or count < 0 or count > capacity or count % 1 ~= 0 then
+		error("getgc: invalid bridge response", 2)
+	end
+	local result = table.create(count)
+	for index = 1, count do
+		result[index] = buffer[index]
+	end
+	return result
+end
 
 local ssbs = {}
 

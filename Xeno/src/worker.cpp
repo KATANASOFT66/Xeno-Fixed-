@@ -858,7 +858,9 @@ void RBXClient::execute(const std::string& source) const {
         "do local function s(i,v)getfenv(debug.info(0,'f'))[i]=v;"
         "getfenv(debug.info(1,'f'))[i]=v;end;"
         "for i,v in pairs(getfenv(debug.info(1,'f')))do s(i,v)end;"
-        "setmetatable(getgenv(),{__newindex=function(t,i,v)rawset(t,i,v)s(i,v)end})end;"
+        "local g=getgenv and getgenv()or{};local m=getmetatable(g);"
+        "if type(m)~='table' then m={} end;"
+        "m.__newindex=function(t,i,v)rawset(t,i,v)s(i,v)end;setmetatable(g,m)end;"
         + source + "\nend}"
     );
 
@@ -900,7 +902,7 @@ bool RBXClient::loadstring(const std::string& source, const std::string& script_
         return false;
     }
 
-    const std::string payload = Compile("return{[ [[" + chunk_name + "]] ]=function(...)do local function s(i, v)getfenv(debug.info(0, 'f'))[i] = v;getfenv(debug.info(1, 'f'))[i] = v;end;for i,v in pairs(getfenv(debug.info(1,'f')))do s(i, v)end;setmetatable(getgenv and getgenv()or{},{__newindex=function(t,i,v)rawset(t,i,v)s(i,v)end})end;" + source + "\nend}");
+    const std::string payload = Compile("return{[ [[" + chunk_name + "]] ]=function(...)do local function s(i, v)getfenv(debug.info(0, 'f'))[i] = v;getfenv(debug.info(1, 'f'))[i] = v;end;for i,v in pairs(getfenv(debug.info(1,'f')))do s(i, v)end;local g=getgenv and getgenv()or{};local m=getmetatable(g);if type(m)~='table' then m={} end;m.__newindex=function(t,i,v)rawset(t,i,v)s(i,v)end;setmetatable(g,m)end;" + source + "\nend}");
     if (payload.empty()) {
         std::cerr << "[loadstring] compile produced no bytecode for '" << chunk_name << "'\n";
         return false;
@@ -3064,6 +3066,21 @@ static bool miscPageBounds(const MiscLuaPage& page, size_t& start, size_t& finis
     return start <= finish && finish <= size_t(page.size);
 }
 
+static std::uintptr_t miscResolveUdataMetatable(HANDLE handle, std::uintptr_t object)
+{
+    const std::uintptr_t field = object + offsets::UdataMetatableField;
+    const std::uintptr_t stored = miscRead<std::uintptr_t>(handle, field);
+    if (!stored)
+        return 0;
+    if (miscIsTable(handle, stored))
+        return stored;
+    if (miscIsTable(handle, stored - field))
+        return stored - field;
+    if (miscIsTable(handle, field - stored))
+        return field - stored;
+    return 0;
+}
+
 template <typename Visit>
 static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& visit, bool tolerant = false)
 {
@@ -3123,9 +3140,10 @@ static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& vis
             }
             if (!valid)
             {
-                if (tolerant)
-                    break;
-                throw std::runtime_error("gc: invalid GC page header");
+                if (!tolerant)
+                    throw std::runtime_error("gc: invalid GC page header");
+                page = pointer(header.list_next) ? header.list_next : 0;
+                continue;
             }
             std::uintptr_t data = page + sizeof(MiscLuaPage);
             if (header.flags == 1)
@@ -3133,9 +3151,10 @@ static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& vis
                 const std::uintptr_t split = miscRead<std::uintptr_t>(handle, data);
                 if (!pointer(split))
                 {
-                    if (tolerant)
-                        break;
-                    throw std::runtime_error("gc: split page data pointer unavailable");
+                    if (!tolerant)
+                        throw std::runtime_error("gc: split page data pointer unavailable");
+                    page = pointer(header.list_next) ? header.list_next : 0;
+                    continue;
                 }
                 data = split;
             }
@@ -3143,13 +3162,14 @@ static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& vis
             finish -= sizeof(MiscLuaPage);
             if (!pointer(data) || finish > 0x7fffffffffffULL - data)
             {
-                if (tolerant)
-                    break;
-                throw std::runtime_error("gc: page data outside the address space");
+                if (!tolerant)
+                    throw std::runtime_error("gc: page data outside the address space");
+                page = pointer(header.list_next) ? header.list_next : 0;
+                continue;
             }
             const auto inspect = [&](const uint8_t* object, std::uintptr_t address) {
                 const uint8_t tag = object[0];
-                if (!tag || (object[0] & 0xb) == ((white ^ 3) & 3))
+                if (!tag || (object[1] & 3) == ((white ^ 3) & 3))
                     return true;
                 return visit(address, static_cast<std::uint32_t>(tag));
             };
@@ -3881,7 +3901,9 @@ std::string RBXClient::HandleMiscRequest(const std::string& operation, const std
             }
         }
         if (index > count) {
-            if (mode == "upvalue_get" || mode == "constant_get" || mode == "stack_get")
+            if (mode == "constant_get")
+                return std::to_string(count) + "\n0";
+            if (mode == "upvalue_get" || mode == "stack_get")
                 throw std::runtime_error("debug slot: index is past the end (" + std::to_string(index) + " of " + std::to_string(count) + ")");
             return "0";
         }
@@ -4025,7 +4047,7 @@ std::string RBXClient::HandleMiscRequest(const std::string& operation, const std
                 throw std::runtime_error("debug.getproto: the result could not be delivered");
             ++output;
             return output < static_cast<size_t>(capacity);
-        });
+        }, true);
         return std::to_string(output);
     }
 
@@ -4138,6 +4160,135 @@ std::string RBXClient::HandleMiscRequest(const std::string& operation, const std
         if (size < 0 || static_cast<size_t>(size) != expected)
             throw std::runtime_error("lz4decompress: invalid data or size");
         return decompressed;
+    }
+
+    if (operation == "getnilinstances") {
+        static constexpr const char* kLease = "00000000-0000-0000-0000-000000000001";
+        miscGcLeaseRequest(handle, state, kLease, false);
+        try {
+            const std::uintptr_t result = miscBridgeValue(handle, miscRoot, "nilinstances_ref", offsets::TagTable);
+            if (!miscIsTable(handle, result))
+                throw std::runtime_error("getnilinstances: result buffer unavailable");
+            const int32_t capacity = miscRead<int32_t>(handle, result + offsets::TableSizeArray);
+            const std::uintptr_t array = miscRead<std::uintptr_t>(handle, result + offsets::TableArray);
+            if (capacity <= 0 || capacity > 262144 || !miscValidPtr(array))
+                throw std::runtime_error("getnilinstances: invalid result buffer");
+
+            const std::uintptr_t global = miscRead<std::uintptr_t>(handle, state + offsets::LuaGlobal);
+            const std::uintptr_t registrySlot = global + offsets::GlobalRegistry;
+            const std::uintptr_t registry = miscValidPtr(global)
+                ? miscRead<std::uintptr_t>(handle, registrySlot + g_tvalueValueOff) : 0;
+            if (!miscValidPtr(registry) || miscRead<uint32_t>(handle, registrySlot + g_tvalueTagOff) != offsets::TagTable ||
+                !g_miscLayout)
+                throw std::runtime_error("getnilinstances: lua registry unavailable");
+            const MiscTableLayout& layout = *g_miscLayout;
+
+            std::uintptr_t cache = 0;
+            {
+                const uint8_t logSize = miscRead<uint8_t>(handle, registry + offsets::TableLsizenode);
+                const std::uintptr_t nodes = miscRead<std::uintptr_t>(handle, registry + layout.nodesOff);
+                if (logSize <= 16 && miscValidPtr(nodes)) {
+                    const size_t nodeCount = size_t{ 1 } << logSize;
+                    std::vector<uint8_t> snapshot(nodeCount * layout.stride);
+                    if (miscReadBytes(handle, nodes, snapshot.data(), snapshot.size())) {
+                        for (size_t i = 0; i < nodeCount; ++i) {
+                            const size_t nodeOff = i * layout.stride;
+                            uint32_t keyTag = 0, valueTag = 0;
+                            uintptr_t key = 0, value = 0;
+                            std::memcpy(&keyTag, snapshot.data() + nodeOff + layout.keyBaseOff + g_tvalueTagOff, 4);
+                            std::memcpy(&key, snapshot.data() + nodeOff + layout.keyBaseOff + g_tvalueValueOff, 8);
+                            std::memcpy(&valueTag, snapshot.data() + nodeOff + g_tvalueValueOff + g_tvalueTagOff, 4);
+                            std::memcpy(&value, snapshot.data() + nodeOff + g_tvalueValueOff, 8);
+                            if ((keyTag & 0xF) == 2 && key == ModuleBase() + offsets::PushInstance &&
+                                valueTag == offsets::TagTable && miscIsTable(handle, value)) {
+                                cache = value;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!cache)
+                throw std::runtime_error("getnilinstances: instance cache unavailable");
+
+            size_t count = 0;
+            const uint8_t logSize = miscRead<uint8_t>(handle, cache + offsets::TableLsizenode);
+            const std::uintptr_t nodes = miscRead<std::uintptr_t>(handle, cache + layout.nodesOff);
+            if (logSize > 16 || !miscValidPtr(nodes))
+                throw std::runtime_error("getnilinstances: invalid instance cache");
+            const size_t nodeCount = size_t{ 1 } << logSize;
+            std::vector<uint8_t> snapshot(nodeCount * layout.stride);
+            if (!miscReadBytes(handle, nodes, snapshot.data(), snapshot.size()))
+                throw std::runtime_error("getnilinstances: could not read instance cache");
+            for (size_t i = 0; i < nodeCount; ++i) {
+                const size_t nodeOff = i * layout.stride;
+                uint32_t keyTag = 0, valueTag = 0;
+                uintptr_t value = 0;
+                std::memcpy(&keyTag, snapshot.data() + nodeOff + layout.keyBaseOff + g_tvalueTagOff, 4);
+                std::memcpy(&valueTag, snapshot.data() + nodeOff + g_tvalueValueOff + g_tvalueTagOff, 4);
+                std::memcpy(&value, snapshot.data() + nodeOff + g_tvalueValueOff, 8);
+                if ((keyTag & 0xF) != 2 || valueTag != offsets::TagUserdata || !miscValidPtr(value))
+                    continue;
+                if (count >= static_cast<size_t>(capacity))
+                    break;
+                const std::uintptr_t target = array + count * size_t(g_tvalueSize);
+                if (!write_memory<std::uintptr_t>(target + g_tvalueValueOff, value, handle) ||
+                    !write_memory<std::uint32_t>(target + g_tvalueValueOff + g_tvalueTagOff, offsets::TagUserdata, handle))
+                    throw std::runtime_error("getnilinstances: result write failed");
+                ++count;
+            }
+            return std::to_string(count);
+        } catch (...) {
+            miscGcLeaseRequest(handle, state, kLease, true);
+            throw;
+        }
+    }
+
+    if (operation == "getgc") {
+        const size_t separator = payload.find('\n');
+        if (separator != 36 || (payload.size() != separator + 2) || (payload.back() != '0' && payload.back() != '1'))
+            throw std::runtime_error("getgc: invalid request");
+        const std::string id = payload.substr(0, separator);
+        if (!miscValidId(id))
+            throw std::runtime_error("getgc: invalid request id");
+        const bool include_tables = payload.back() == '1';
+        const std::uintptr_t pending = pendingTable("gc_pending");
+        const std::uintptr_t request = miscBridgeValue(handle, pending, id, offsets::TagTable);
+        if (!miscIsTable(handle, request))
+            throw std::runtime_error("getgc: pending entry not found");
+        const std::uintptr_t result = miscBridgeValue(handle, request, "result", offsets::TagTable);
+        if (!miscIsTable(handle, result))
+            throw std::runtime_error("getgc: result buffer unavailable");
+        const int32_t capacity = miscRead<int32_t>(handle, result + offsets::TableSizeArray);
+        const std::uintptr_t array = miscRead<std::uintptr_t>(handle, result + offsets::TableArray);
+        if (capacity <= 0 || capacity > 262144 || !miscValidPtr(array))
+            throw std::runtime_error("getgc: invalid result capacity");
+
+        MiscGcPause paused(handle, state);
+        std::vector<uint8_t> output;
+        output.reserve(static_cast<size_t>(capacity) * g_tvalueSize);
+        size_t count = 0;
+        std::vector<uint8_t> entry(g_tvalueSize, 0);
+        miscWalkLiveObjects(handle, state, [&](std::uintptr_t live, std::uint32_t tag) {
+            bool take = tag == offsets::TValueFunctionTag;
+            if (!take && include_tables && (tag == offsets::TagTable || tag == offsets::TagUserdata))
+                take = true;
+            if (!take)
+                return true;
+            if (count >= static_cast<size_t>(capacity))
+                return false;
+            std::fill(entry.begin(), entry.end(), uint8_t{ 0 });
+            const std::uintptr_t value = live;
+            std::memcpy(entry.data() + g_tvalueValueOff, &value, sizeof(value));
+            const std::uint32_t tvalTag = tag;
+            std::memcpy(entry.data() + g_tvalueValueOff + g_tvalueTagOff, &tvalTag, sizeof(tvalTag));
+            output.insert(output.end(), entry.begin(), entry.end());
+            ++count;
+            return true;
+        }, true);
+        if (count && !miscWriteBytes(handle, array, output.data(), output.size()))
+            throw std::runtime_error("getgc: could not deliver objects");
+        return std::to_string(count);
     }
 
     if (operation == "cache_prepare") {
