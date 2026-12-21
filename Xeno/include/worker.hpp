@@ -98,6 +98,7 @@ namespace offsets {
     constexpr std::uint64_t ExtraCapabilities = 0x80;
     
     constexpr std::uint64_t ClientApplyDmTrackingCapabilities = 0x86aeb10;
+    constexpr std::uint64_t ClientScriptTimeoutValueMsec = 0x870DB38;
     constexpr std::uint64_t ProtoNested = 0x18;   
     constexpr std::uint64_t ProtoSizeP = 0xB4;    
     constexpr std::uint64_t ProtoUserdata = 0x70; 
@@ -128,6 +129,8 @@ namespace offsets {
     constexpr std::uint64_t ProtoMaxStackSize = 0x4;
     constexpr std::uint64_t ProtoDebugName = 0x40;
     constexpr std::uint64_t ProtoK = 0x48;
+    constexpr std::uint64_t ProtoCode = 0x50;
+    constexpr std::uint64_t ProtoSizeCode = 0xB0;
     constexpr std::uint64_t ProtoSizeK = 0xA4;
     constexpr std::uint64_t ProtoSizeUpvalues = 0xB8;
     constexpr std::uint64_t ProtoUpvalues = 0x88;
@@ -446,6 +449,7 @@ public:
 
     
     bool PatchDmTrackingCapabilities() const;
+bool ExtendScriptTimeout() const;
 
     
     

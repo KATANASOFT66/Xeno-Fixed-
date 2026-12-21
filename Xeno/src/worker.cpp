@@ -362,6 +362,49 @@ bool RBXClient::PatchDmTrackingCapabilities() const {
 
 
 
+bool RBXClient::ExtendScriptTimeout() const {
+    const std::uintptr_t base = ModuleBase();
+    if (base == 0 || handle == nullptr)
+        return false;
+    const std::uintptr_t address = base + offsets::ClientScriptTimeoutValueMsec;
+    std::int32_t current = 0;
+    SIZE_T read = 0;
+    if (!ReadProcessMemory(handle, reinterpret_cast<LPCVOID>(address), &current, sizeof(current), &read) || read != sizeof(current)) {
+        std::cerr << "[!] Could not read ClientScriptTimeoutValueMsec\n";
+        return false;
+    }
+    std::cout << "[+] ClientScriptTimeoutValueMsec = " << current << " ms\n";
+    std::int32_t extended = 900000;
+    if (current <= 0 || current > 3600000) {
+        std::cerr << "[!] ClientScriptTimeoutValueMsec looks invalid, not touching it\n";
+        return false;
+    }
+    if (current >= extended)
+        return true;
+    SIZE_T written = 0;
+    if (NtWriteVirtualMemory(handle, reinterpret_cast<PVOID>(address), &extended, sizeof(extended), &written) != 0 || written != sizeof(extended)) {
+        DWORD oldProtection = 0;
+        if (!VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(extended), PAGE_READWRITE, &oldProtection)) {
+            std::cerr << "[!] Could not change protection of ClientScriptTimeoutValueMsec\n";
+            return false;
+        }
+        written = 0;
+        const bool ok = NtWriteVirtualMemory(handle, reinterpret_cast<PVOID>(address), &extended, sizeof(extended), &written) == 0 && written == sizeof(extended);
+        DWORD ignored = 0;
+        VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(extended), oldProtection, &ignored);
+        if (!ok) {
+            std::cerr << "[!] Could not write ClientScriptTimeoutValueMsec\n";
+            return false;
+        }
+    }
+    std::int32_t verify = 0;
+    SIZE_T got = 0;
+    const bool done = ReadProcessMemory(handle, reinterpret_cast<LPCVOID>(address), &verify, sizeof(verify), &got) && got == sizeof(verify) && verify == extended;
+    if (done)
+        std::cout << "[+] ClientScriptTimeoutValueMsec extended to " << extended << " ms\n";
+    return done;
+}
+
 bool PatchDmTrackingCapabilitiesForProcess(DWORD processID) {
     const std::uintptr_t base = GetBase(processID);
     if (base == 0)
@@ -505,6 +548,8 @@ RBXClient::RBXClient(DWORD processID) :
         std::cout << "[+] ClientApplyDmTrackingCapabilities disabled (0)\n";
     else
         std::cerr << "[!] Could not disable ClientApplyDmTrackingCapabilities FFlag\n";
+
+    ExtendScriptTimeout();
 
     PROCESS_MEMORY_COUNTERS memory_counter;
     K32GetProcessMemoryInfo(handle, &memory_counter, sizeof(memory_counter));
@@ -1038,8 +1083,8 @@ static Luau::CompileOptions make_compile_options(bool resolveHttpGet = true)
 {
     static const char* commonGlobals[] = { "Game", "Workspace", "game", "plugin", "script", "shared", "workspace", "_G", "_ENV", nullptr };
     Luau::CompileOptions options;
-    options.debugLevel = 1;
-    options.optimizationLevel = 1;
+    options.debugLevel = 2;
+    options.optimizationLevel = 2;
     options.mutableGlobals = commonGlobals;
     options.vectorLib = "Vector3";
     options.vectorCtor = "new";
@@ -3169,7 +3214,7 @@ static void miscWalkLiveObjects(HANDLE handle, std::uintptr_t state, Visit&& vis
             }
             const auto inspect = [&](const uint8_t* object, std::uintptr_t address) {
                 const uint8_t tag = object[0];
-                if (!tag || (object[1] & 3) == ((white ^ 3) & 3))
+                if (!tag || (object[2] & 3) == ((white ^ 3) & 3))
                     return true;
                 return visit(address, static_cast<std::uint32_t>(tag));
             };
@@ -4242,6 +4287,186 @@ std::string RBXClient::HandleMiscRequest(const std::string& operation, const std
             miscGcLeaseRequest(handle, state, kLease, true);
             throw;
         }
+    }
+
+    if (operation == "getrunningscripts") {
+        if (!miscValidId(payload))
+            throw std::runtime_error("getrunningscripts: invalid request");
+        const std::uintptr_t request = miscBridgeValue(handle, pendingTable("runningscripts_pending"), payload, offsets::TagTable);
+        if (!miscIsTable(handle, request))
+            throw std::runtime_error("getrunningscripts: pending entry not found");
+        const std::uintptr_t result = miscBridgeValue(handle, request, "result", offsets::TagTable);
+        if (!miscIsTable(handle, result))
+            throw std::runtime_error("getrunningscripts: result buffer unavailable");
+        const int32_t capacity = miscRead<int32_t>(handle, result + offsets::TableSizeArray);
+        const std::uintptr_t array = miscRead<std::uintptr_t>(handle, result + offsets::TableArray);
+        if (capacity <= 0 || capacity > 262144 || !miscValidPtr(array))
+            throw std::runtime_error("getrunningscripts: invalid result buffer");
+
+        std::unordered_map<std::uintptr_t, std::uintptr_t> cacheMap;
+        if (g_miscLayout) {
+            const std::uintptr_t cache = miscFindInstanceCache(handle, state, ModuleBase(), nullptr);
+            const MiscTableLayout& layout = *g_miscLayout;
+            const uint8_t logSize = cache ? miscRead<uint8_t>(handle, cache + offsets::TableLsizenode) : 0;
+            const std::uintptr_t nodes = cache ? miscRead<std::uintptr_t>(handle, cache + layout.nodesOff) : 0;
+            if (logSize <= 20 && miscValidPtr(nodes)) {
+                const size_t nodeCount = size_t{ 1 } << logSize;
+                const size_t bytes = nodeCount * layout.stride;
+                if (bytes != 0 && bytes <= (8 << 20)) {
+                    std::vector<uint8_t> snapshot(bytes);
+                    if (miscReadBytes(handle, nodes, snapshot.data(), bytes)) {
+                        for (size_t i = 0; i < nodeCount; ++i) {
+                            const size_t nodeOff = i * layout.stride;
+                            uint32_t keyTag = 0, valueTag = 0;
+                            uintptr_t key = 0, value = 0;
+                            std::memcpy(&keyTag, snapshot.data() + nodeOff + layout.keyBaseOff + g_tvalueTagOff, 4);
+                            std::memcpy(&key, snapshot.data() + nodeOff + layout.keyBaseOff + g_tvalueValueOff, 8);
+                            std::memcpy(&valueTag, snapshot.data() + nodeOff + g_tvalueValueOff + g_tvalueTagOff, 4);
+                            std::memcpy(&value, snapshot.data() + nodeOff + g_tvalueValueOff, 8);
+                            if ((keyTag & 0xF) == 2 && valueTag == offsets::TagUserdata && miscValidPtr(key) && miscValidPtr(value))
+                                cacheMap.emplace(key, value);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<std::uintptr_t> scripts;
+        miscWalkLiveObjects(handle, state, [&](std::uintptr_t live, std::uint32_t tag) {
+            if (tag != 9u)
+                return true;
+            const std::uintptr_t extra = miscRead<std::uintptr_t>(handle, live + offsets::LuaUserdata);
+            if (!miscValidPtr(extra))
+                return true;
+            const std::uintptr_t script = miscRead<std::uintptr_t>(handle, extra + offsets::ExtraScript);
+            const std::uintptr_t reference = miscRead<std::uintptr_t>(handle, extra + offsets::ExtraScriptRef);
+            const int32_t uses = miscValidPtr(reference) ? miscRead<int32_t>(handle, reference + offsets::RefUses) : 0;
+            if (!miscValidPtr(script) || !miscValidPtr(reference) || uses <= 0)
+                return true;
+            const auto found = cacheMap.find(script);
+            if (found == cacheMap.end())
+                return true;
+            if (std::find(scripts.begin(), scripts.end(), found->second) != scripts.end())
+                return true;
+            scripts.push_back(found->second);
+            return true;
+        }, true);
+
+        size_t count = 0;
+        for (; count < scripts.size() && count < static_cast<size_t>(capacity); ++count) {
+            const std::uintptr_t target = array + count * size_t(g_tvalueSize);
+            if (!write_memory<std::uintptr_t>(target + g_tvalueValueOff, scripts[count], handle) ||
+                !write_memory<std::uint32_t>(target + g_tvalueValueOff + g_tvalueTagOff, offsets::TagUserdata, handle))
+                throw std::runtime_error("getrunningscripts: could not deliver scripts");
+        }
+        return std::to_string(count);
+    }
+
+    if (operation == "functionhash") {
+        if (!miscValidId(payload))
+            throw std::runtime_error("getfunctionhash: invalid request");
+        const std::uintptr_t pending = pendingTable("hash_pending");
+        const std::uintptr_t request = miscBridgeValue(handle, pending, payload, offsets::TagTable);
+        if (!miscIsTable(handle, request))
+            throw std::runtime_error("getfunctionhash: pending entry not found");
+        const std::uintptr_t fn = miscBridgeValue(handle, request, "fn", offsets::TValueFunctionTag);
+        if (!fn)
+            throw std::runtime_error("getfunctionhash: function expected");
+        const std::uintptr_t proto = miscRead<std::uintptr_t>(handle, fn + offsets::ClosureProto);
+        if (!miscValidPtr(proto))
+            throw std::runtime_error("getfunctionhash: prototype unavailable");
+
+        XXH64_state_t* hash = XXH64_createState();
+        if (!hash)
+            throw std::runtime_error("getfunctionhash: hasher unavailable");
+        XXH64_reset(hash, 0);
+        const uint8_t isVararg = miscRead<uint8_t>(handle, proto + 3);
+        const uint8_t numparams = miscRead<uint8_t>(handle, proto + 7);
+        XXH64_update(hash, &isVararg, sizeof(isVararg));
+        XXH64_update(hash, &numparams, sizeof(numparams));
+
+        const int32_t sizeCode = miscRead<int32_t>(handle, proto + offsets::ProtoSizeCode);
+        const std::uintptr_t code = miscRead<std::uintptr_t>(handle, proto + offsets::ProtoCode);
+        if (sizeCode <= 0 || sizeCode > (1 << 24) || !miscValidPtr(code))
+        {
+            XXH64_freeState(hash);
+            throw std::runtime_error("getfunctionhash: code unavailable");
+        }
+        {
+            std::vector<uint8_t> bytes(size_t(sizeCode) * sizeof(std::uint32_t));
+            if (!miscReadBytes(handle, code, bytes.data(), bytes.size()))
+            {
+                XXH64_freeState(hash);
+                throw std::runtime_error("getfunctionhash: code unreadable");
+            }
+            XXH64_update(hash, bytes.data(), bytes.size());
+        }
+
+        const int32_t sizeK = miscRead<int32_t>(handle, proto + offsets::ProtoSizeK);
+        const std::uintptr_t constants = miscRead<std::uintptr_t>(handle, proto + offsets::ProtoK);
+        if (sizeK > 0 && sizeK < (1 << 20) && miscValidPtr(constants)) {
+            for (int32_t index = 0; index < sizeK; ++index) {
+                const std::uintptr_t slot = constants + size_t(index) * g_tvalueSize;
+                const uint32_t tag = miscRead<uint32_t>(handle, slot + g_tvalueTagOff) & 0xF;
+                const std::uintptr_t value = miscRead<std::uintptr_t>(handle, slot + g_tvalueValueOff);
+                XXH64_update(hash, &tag, sizeof(tag));
+                if (tag == 5u) {
+                    const uint32_t length = miscRead<uint32_t>(handle, value + offsets::TStringLen);
+                    if (length > 0 && length < (1u << 24) && miscValidPtr(value)) {
+                        std::vector<uint8_t> text(length);
+                        if (miscReadBytes(handle, value + offsets::TStringData, text.data(), text.size()))
+                            XXH64_update(hash, text.data(), text.size());
+                    }
+                } else if (tag == 3u || tag == 1u) {
+                    XXH64_update(hash, &value, sizeof(value));
+                }
+            }
+        }
+        const XXH64_hash_t digest = XXH64_digest(hash);
+        XXH64_freeState(hash);
+        char text[17] = {};
+        std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(digest));
+        return std::string(text);
+    }
+
+    if (operation == "getcallbackvalue") {
+        const size_t separator = payload.find('\n');
+        if (separator != 36)
+            throw std::runtime_error("getcallbackvalue: invalid request");
+        const std::string id = payload.substr(0, separator);
+        if (!miscValidId(id))
+            throw std::runtime_error("getcallbackvalue: invalid request id");
+        const std::string property = payload.substr(separator + 1);
+        const std::uintptr_t pending = pendingTable("callback_pending");
+        const std::uintptr_t request = miscBridgeValue(handle, pending, id, offsets::TagTable);
+        if (!miscIsTable(handle, request))
+            throw std::runtime_error("getcallbackvalue: pending entry not found");
+        const std::uintptr_t userdata = miscBridgeValue(handle, request, "instance", offsets::TagUserdata);
+        if (!miscValidPtr(userdata) || miscRead<uint8_t>(handle, userdata) != offsets::TagUserdata)
+            throw std::runtime_error("getcallbackvalue: Instance expected");
+        const std::uintptr_t instance = miscRead<std::uintptr_t>(handle, userdata + 0x10);
+        if (!miscValidPtr(instance))
+            throw std::runtime_error("getcallbackvalue: Instance unavailable");
+
+        std::vector<std::uintptr_t> candidates;
+        for (std::uintptr_t field = 0; field < 0x600; field += sizeof(std::uintptr_t)) {
+            const std::uintptr_t address = instance + field;
+            const std::uintptr_t value = miscRead<std::uintptr_t>(handle, address);
+            if (!miscValidPtr(value) || std::find(candidates.begin(), candidates.end(), value) != candidates.end())
+                continue;
+            if (miscRead<uint32_t>(handle, address + g_tvalueTagOff) != offsets::TValueFunctionTag)
+                continue;
+            if (miscRead<uint8_t>(handle, value) != offsets::TValueFunctionTag)
+                continue;
+            if (miscRead<uint8_t>(handle, value + offsets::ClosureIsC) != 0)
+                continue;
+            candidates.push_back(value);
+        }
+        if (candidates.size() != 1)
+            return "0";
+        if (!miscReplaceField(handle, request, "callback", offsets::TValueFunctionTag, candidates[0]))
+            return "0";
+        return "1";
     }
 
     if (operation == "getgc") {

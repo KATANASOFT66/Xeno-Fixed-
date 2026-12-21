@@ -1,6 +1,6 @@
 
 
---!optimize 1
+--!optimize 2
 
 local XENO_UNIQUE = "%XENO_UNIQUE_ID%"
 
@@ -2545,6 +2545,9 @@ Xeno.slot_pending = {}
 Xeno.proto_pending = {}
 Xeno.hook_pending = {}
 Xeno.restore_pending = {}
+Xeno.hash_pending = {}
+Xeno.callback_pending = {}
+Xeno.runningscripts_pending = {}
 
 
 
@@ -2583,6 +2586,9 @@ local miscBridgeRoot = {
 	proto_pending = Xeno.proto_pending,
 	hook_pending = Xeno.hook_pending,
 	restore_pending = Xeno.restore_pending,
+	hash_pending = Xeno.hash_pending,
+	callback_pending = Xeno.callback_pending,
+	runningscripts_pending = Xeno.runningscripts_pending,
 	registry_ref = {},
 	renv_ref = Xeno.renv_ref,
 	readonly_probe = { writable = {}, frozen = table.freeze({}) },
@@ -3049,7 +3055,7 @@ function Xeno.getrenv()
 			return environment
 		end
 	end
-	return renv
+	return rawGetfenv(0)
 end
 
 function Xeno.isexecutorclosure(func)
@@ -3188,9 +3194,34 @@ function Xeno.getnilinstances()
 end
 
 function Xeno.getrunningscripts()
+	local capacity = 4096
+	local buffer = table.create(capacity, false)
+	local id = nextBridgeId()
+	Xeno.runningscripts_pending[id] = { result = buffer }
+	local ok, body = pcall(miscRequest, "getrunningscripts", id)
+	Xeno.runningscripts_pending[id] = nil
 	local scripts = {}
+	local seen = {}
+	local function add(instance)
+		if instance and not seen[instance] then
+			seen[instance] = true
+			scripts[#scripts + 1] = instance
+		end
+	end
+	if ok then
+		local count = tonumber(body)
+		if count and count >= 0 and count <= capacity and count % 1 == 0 then
+			for index = 1, count do
+				add(buffer[index])
+				buffer[index] = false
+			end
+		end
+	end
 	for _, v in pairs(Xeno.getinstances()) do
-		if v:IsA("LocalScript") and v.Enabled then table.insert(scripts, v) end
+		if (v:IsA("LocalScript") and v.Enabled) or
+			(v:IsA("Script") and v.Enabled and v.RunContext == Enum.RunContext.Client) then
+			add(v)
+		end
 	end
 	return scripts
 end
@@ -4712,6 +4743,35 @@ function Xeno.getscriptclosure(script_instance)
 	end
 end
 Xeno.getscriptfunction = Xeno.getscriptclosure
+
+function Xeno.getfunctionhash(func)
+	assert(type(func) == "function", "invalid argument #1 to 'getfunctionhash' (function expected, got " .. type(func) .. ") ", 2)
+	local id = nextBridgeId()
+	Xeno.hash_pending[id] = { fn = func }
+	local ok, result = pcall(queuedMiscRequest, "functionhash", id)
+	Xeno.hash_pending[id] = nil
+	if not ok then
+		error(result, 2)
+	end
+	return result
+end
+Xeno.get_function_hash = Xeno.getfunctionhash
+
+function Xeno.getcallbackvalue(instance, property)
+	assert(typeof(instance) == "Instance", "invalid argument #1 to 'getcallbackvalue' (Instance expected, got " .. typeof(instance) .. ") ", 2)
+	assert(type(property) == "string", "invalid argument #2 to 'getcallbackvalue' (string expected, got " .. type(property) .. ") ", 2)
+	local id = nextBridgeId()
+	local request = { instance = instance, callback = false }
+	Xeno.callback_pending[id] = request
+	local ok, result = pcall(queuedMiscRequest, "getcallbackvalue", id .. "\n" .. property)
+	local callback = request.callback
+	Xeno.callback_pending[id] = nil
+	if not ok then
+		error(result, 2)
+	end
+	return result == "1" and callback or nil
+end
+Xeno.get_callback_value = Xeno.getcallbackvalue
 
 function Xeno.getgc(include_tables)
 	local capacity = 65536
