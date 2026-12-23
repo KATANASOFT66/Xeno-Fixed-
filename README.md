@@ -34,7 +34,9 @@ A maintained fork of Xeno, fixed and improved by **debug.lol** and **lol018319**
 ### Hookfunc test <img width="997" height="494" alt="image" src="https://github.com/user-attachments/assets/89816b35-2a9b-41a0-abe3-d2fdf86fd171" />
 
 ---
-
+## goals
+70sunc
+faster luau i am modding luau
 ## Notes
 
 - Keep credits to **Rizve** (original source), **debug.lol** (fixes), and **lol018319** (project starter).
