@@ -2547,6 +2547,7 @@ Xeno.hook_pending = {}
 Xeno.restore_pending = {}
 Xeno.hash_pending = {}
 Xeno.callback_pending = {}
+Xeno.scriptable_pending = {}
 Xeno.runningscripts_pending = {}
 
 
@@ -2588,6 +2589,7 @@ local miscBridgeRoot = {
 	restore_pending = Xeno.restore_pending,
 	hash_pending = Xeno.hash_pending,
 	callback_pending = Xeno.callback_pending,
+	scriptable_pending = Xeno.scriptable_pending,
 	runningscripts_pending = Xeno.runningscripts_pending,
 	registry_ref = {},
 	renv_ref = Xeno.renv_ref,
@@ -2962,23 +2964,78 @@ function Xeno.rconsoleinput(text)
 end
 Xeno.consoleinput = Xeno.rconsoleinput
 
+local function scriptableRequest(instance, mode, property, state)
+	local id = nextBridgeId()
+	Xeno.scriptable_pending[id] = { instance = instance }
+	local payload = id .. "\n" .. mode .. "\n" .. property
+	if state ~= nil then
+		payload = payload .. "\n" .. (state and "1" or "0")
+	end
+	local ok, result = pcall(miscRequest, "scriptable", payload)
+	Xeno.scriptable_pending[id] = nil
+	if not ok then
+		return false, false, result
+	end
+	return true, result == "1"
+end
+
+local function scriptableRead(instance, property)
+	local ok, state = scriptableRequest(instance, "get", property)
+	return ok and state or false
+end
+
+local function scriptableWrite(instance, property, state)
+	local ok, previous = scriptableRequest(instance, "set", property, state and true or false)
+	if not ok then
+		return false
+	end
+	return previous
+end
+
+local function withScriptable(instance, property, action)
+	if scriptableRead(instance, property) then
+		return action()
+	end
+	local previous = scriptableWrite(instance, property, true)
+	local ok, result = pcall(action)
+	scriptableWrite(instance, property, previous)
+	if not ok then
+		error(result, 0)
+	end
+	return result
+end
+
 function Xeno.gethiddenproperty(instance, property)
 	assert(typeof(instance) == "Instance", "invalid argument #1 to 'gethiddenproperty' (Instance expected, got " .. typeof(instance) .. ") ", 2)
-	local success, r = pcall(function()
+	assert(type(property) == "string", "invalid argument #2 to 'gethiddenproperty' (string expected, got " .. type(property) .. ") ", 2)
+	local reported_scriptable = scriptableRead(instance, property)
+	local ok, result = pcall(withScriptable, instance, property, function()
 		return instance[property]
 	end)
-	if success then
-		return r, false
+	if not ok then
+		return nil, not reported_scriptable
 	end
-
-	local success, r = pcall(function()
-		return _game:GetService("UGCValidationService"):GetPropertyValue(instance, property)
-	end)
-
-	if success then
-		return r, true
-	end
+	return result, not reported_scriptable
 end
+
+function Xeno.sethiddenproperty(instance, property, value)
+	assert(typeof(instance) == "Instance", "invalid argument #1 to 'sethiddenproperty' (Instance expected, got " .. typeof(instance) .. ") ", 2)
+	assert(type(property) == "string", "invalid argument #2 to 'sethiddenproperty' (string expected, got " .. type(property) .. ") ", 2)
+	assert(value ~= nil, "missing argument #3 to 'sethiddenproperty'")
+	local was_scriptable = scriptableRead(instance, property)
+	withScriptable(instance, property, function()
+		instance[property] = value
+		return true
+	end)
+	return not was_scriptable
+end
+
+Xeno.gethiddenprop = Xeno.gethiddenproperty
+Xeno.sethiddenprop = Xeno.sethiddenproperty
+Xeno.get_hidden_property = Xeno.gethiddenproperty
+Xeno.set_hidden_property = Xeno.sethiddenproperty
+Xeno.gethproperty = Xeno.gethiddenproperty
+Xeno.sethproperty = Xeno.sethiddenproperty
 
 local renv = {
 	print = print, warn = warn, error = error, assert = assert, collectgarbage = collectgarbage, require = require,
@@ -3052,6 +3109,20 @@ function Xeno.getrenv()
 		local environment = Xeno.__misc_bridge.renv_ref
 		if type(environment) == "table" and environment ~= Xeno.renv_ref then
 			runtimeRenv = environment
+			if not Xeno.__renvCountLogged then
+				Xeno.__renvCountLogged = true
+				local mainCount, mainGlobalCount = 0, 0
+				for _ in pairs(environment) do mainCount += 1 end
+				if type(environment._G) == "table" then for _ in pairs(environment._G) do mainGlobalCount += 1 end end
+				local fenv0 = rawGetfenv(0)
+				local execCount, execGlobalCount = 0, 0
+				for _ in pairs(fenv0) do execCount += 1 end
+				if type(fenv0._G) == "table" then for _ in pairs(fenv0._G) do execGlobalCount += 1 end end
+				print("[RENVDBG] mainEnv=" .. mainCount .. " main_G=" .. mainGlobalCount ..
+					" mainSameG=" .. tostring(environment._G == environment) ..
+					" execEnv=" .. execCount .. " exec_G=" .. execGlobalCount ..
+					" execSameG=" .. tostring(fenv0._G == fenv0))
+			end
 			return environment
 		end
 	end
@@ -3283,6 +3354,11 @@ function Xeno.getsenv(script_instance)
 		script = script_instance,
 		environment = {},
 	}
+	local lease_id = nextBridgeId()
+	local pause_ok, pause_result = pcall(enqueueMiscRequest, "gc_pause", lease_id)
+	if not pause_ok or pause_result ~= "1" then
+		error(pause_ok and "getsenv: could not pause garbage collection" or pause_result, 2)
+	end
 	Xeno.senv_pending[id] = request
 	local ok, result = pcall(enqueueMiscRequest, "getsenv", id)
 	local environment = request.environment
@@ -3290,6 +3366,10 @@ function Xeno.getsenv(script_instance)
 		senv_cache[script_instance] = environment
 	end
 	Xeno.senv_pending[id] = nil
+	local thaw_ok, thaw_result = pcall(enqueueMiscRequest, "gc_resume", lease_id)
+	if not thaw_ok or thaw_result ~= "1" then
+		error(thaw_ok and "getsenv: could not resume garbage collection" or thaw_result, 2)
+	end
 
 	if not ok then
 		error(result, 2)
@@ -3562,9 +3642,11 @@ end
 local function debugNups(fn)
 	local count = 0
 	local id = nextBridgeId()
+	local lease = gc_freeze()
 	Xeno.debug_pending[id] = fn
 	local ok, result = pcall(queuedMiscRequest, "debug_nups", id)
 	Xeno.debug_pending[id] = nil
+	gc_thaw(lease)
 	if ok then
 		count = tonumber(result) or 0
 	end
@@ -3704,6 +3786,7 @@ local function debug_getupvalues(fn)
 		end
 
 		local id = nextBridgeId()
+		local lease = gc_freeze()
 		Xeno.upvalue_pending[id] = { fn = fn, result = result }
 		local ok, body = pcall(queuedMiscRequest, "debug_upvalues", id)
 		local values
@@ -3714,6 +3797,7 @@ local function debug_getupvalues(fn)
 			end
 		end
 		Xeno.upvalue_pending[id] = nil
+		gc_thaw(lease)
 
 		if not ok then
 			error(body, 2)
@@ -3742,6 +3826,7 @@ local function debug_getconstants(fn)
 	local buffer = table.create(capacity, false)
 	local id = nextBridgeId()
 
+	local lease = gc_freeze()
 	Xeno.constants_pending[id] = { fn = fn, result = buffer }
 	local ok, body = pcall(queuedMiscRequest, "debug_constants", id)
 	local result
@@ -3757,6 +3842,7 @@ local function debug_getconstants(fn)
 		end
 	end
 	Xeno.constants_pending[id] = nil
+	gc_thaw(lease)
 	if not ok then
 		error(body, 2)
 	end
@@ -3780,6 +3866,7 @@ local function debug_slot(mode, fn, thread, index, value, occurrence)
 		named = named,
 		value = holder,
 	}
+	local lease = gc_freeze()
 	local ok, body = pcall(queuedMiscRequest, "debug_slot", id .. "\n" .. mode)
 	local delivered = result[1]
 	local stack
@@ -3795,6 +3882,7 @@ local function debug_slot(mode, fn, thread, index, value, occurrence)
 		end
 	end
 	Xeno.slot_pending[id] = nil
+	gc_thaw(lease)
 	if not ok then
 		error(body, 2)
 	end
@@ -3866,9 +3954,11 @@ end
 
 local function proto_count(fn, context)
 	local id = nextBridgeId()
+	local lease = gc_freeze()
 	Xeno.proto_pending[id] = { fn = fn }
 	local ok, body = pcall(queuedMiscRequest, "debug_proto", id .. "\nproto_count")
 	Xeno.proto_pending[id] = nil
+	gc_thaw(lease)
 	if not ok then
 		error(body, 2)
 	end
@@ -3896,9 +3986,11 @@ local function debug_getprotos(fn)
 	end
 
 	local id = nextBridgeId()
+	local lease = gc_freeze()
 	Xeno.proto_pending[id] = { fn = fn, shells = shells }
 	local ok, body = pcall(queuedMiscRequest, "debug_proto", id .. "\nproto_fill")
 	Xeno.proto_pending[id] = nil
+	gc_thaw(lease)
 	if not ok then
 		error(body, 2)
 	end
@@ -3922,9 +4014,11 @@ local function debug_getproto(fn, index, activated)
 		local capacity = 4096
 		local buffer = table.create(capacity, false)
 		local id = nextBridgeId()
+		local lease = gc_freeze()
 		Xeno.proto_pending[id] = { fn = fn, index = index, result = buffer }
 		local ok, body = pcall(queuedMiscRequest, "debug_proto", id .. "\nproto_active")
 		Xeno.proto_pending[id] = nil
+		gc_thaw(lease)
 		if not ok then
 			error(body, 2)
 		end
@@ -3946,9 +4040,11 @@ local function debug_getproto(fn, index, activated)
 	proto_keep[shell] = fn
 
 	local id = nextBridgeId()
+	local lease = gc_freeze()
 	Xeno.proto_pending[id] = { fn = fn, index = index, shell = shell }
 	local ok, body = pcall(queuedMiscRequest, "debug_proto", id .. "\nproto_one")
 	Xeno.proto_pending[id] = nil
+	gc_thaw(lease)
 	if not ok then
 		error(body, 2)
 	end
@@ -4738,9 +4834,37 @@ function Xeno.getscriptclosure(script_instance)
 	local class_name = script_instance.ClassName
 	assert(class_name == "LocalScript" or class_name == "ModuleScript" or class_name == "Script" or class_name == "CoreScript",
 		"invalid argument #1 to 'getscriptclosure' (script expected, got " .. class_name .. ") ")
-	return function()
-		return table.clone(Xeno.require(script_instance))
+	local environment = setmetatable({ script = script_instance }, { __index = getfenv(2) })
+	local id = nextBridgeId()
+	local request = {
+		thread = coroutine.create(function() end),
+		fn = function() end,
+	}
+	local lease = gc_freeze()
+	Xeno.bytecode_pending[id] = script_instance
+	Xeno.script_closure_pending[id] = request
+	local ok, result = pcall(miscRequest, "getscriptclosure", id .. "\n" .. class_name)
+	local fn = request.fn
+	if ok and result == "2" then
+		local cloned, value = pcall(Xeno.clonefunction, fn)
+		if cloned then
+			fn, result = value, "1"
+		else
+			ok, result = false, value
+		end
 	end
+	Xeno.bytecode_pending[id] = nil
+	Xeno.script_closure_pending[id] = nil
+	gc_thaw(lease)
+	if not ok then
+		error(result, 2)
+	end
+	if result == "0" then
+		return nil
+	end
+	assert(result == "1", "invalid bridge response")
+	setfenv(fn, environment)
+	return fn
 end
 Xeno.getscriptfunction = Xeno.getscriptclosure
 
@@ -4772,6 +4896,8 @@ function Xeno.getcallbackvalue(instance, property)
 	return result == "1" and callback or nil
 end
 Xeno.get_callback_value = Xeno.getcallbackvalue
+Xeno.getcallbackmember = Xeno.getcallbackvalue
+Xeno.get_callback_member = Xeno.getcallbackvalue
 
 function Xeno.getgc(include_tables)
 	local capacity = 65536
@@ -4794,35 +4920,17 @@ function Xeno.getgc(include_tables)
 	return result
 end
 
-local ssbs = {}
-
 function Xeno.isscriptable(object, property)
-	if object and typeof(object) == 'Instance' then
-		local s, r = pcall(function()
-			return ssbs[object][property]
-		end)
-		if s and r ~= nil then
-			return r
-		end
-		local s, r = pcall(function()
-			return object[property] ~= nil
-		end)
-		return s and r
-	end
-	return false
+	assert(typeof(object) == "Instance", "invalid argument #1 to 'isscriptable' (Instance expected, got " .. typeof(object) .. ") ", 2)
+	assert(type(property) == "string", "invalid argument #2 to 'isscriptable' (string expected, got " .. type(property) .. ") ", 2)
+	return scriptableRead(object, property)
 end
 
-function Xeno.setscriptable(object, property, bool)
-	if object and typeof(object) == 'Instance' and property then
-		local scriptable = Xeno.isscriptable(object, property)
-		local s = pcall(function()
-			ssbs[object][property] = bool
-		end)
-		if not s then
-			ssbs[object] = {[property] = bool}
-		end
-		return scriptable
-	end
+function Xeno.setscriptable(object, property, state)
+	assert(typeof(object) == "Instance", "invalid argument #1 to 'setscriptable' (Instance expected, got " .. typeof(object) .. ") ", 2)
+	assert(type(property) == "string", "invalid argument #2 to 'setscriptable' (string expected, got " .. type(property) .. ") ", 2)
+	assert(type(state) == "boolean", "invalid argument #3 to 'setscriptable' (boolean expected, got " .. type(state) .. ") ", 2)
+	return scriptableWrite(object, property, state)
 end
 
 originalFunctions = table.clone(Xeno)

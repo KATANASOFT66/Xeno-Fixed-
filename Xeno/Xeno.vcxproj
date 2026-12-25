@@ -184,6 +184,8 @@
     <ClInclude Include="include\Luau\Ast.h" />
     <ClInclude Include="include\Luau\Bytecode.h" />
     <ClInclude Include="include\Luau\BytecodeBuilder.h" />
+    <ClInclude Include="include\Luau\BytecodeDump.h" />
+    <ClInclude Include="include\Luau\BytecodeSlotAllocation.h" />
     <ClInclude Include="include\Luau\BytecodeUtils.h" />
     <ClInclude Include="include\Luau\Common.h" />
     <ClInclude Include="include\Luau\Compiler.h" />
@@ -253,6 +255,7 @@
     <ClCompile Include="src\Luau\BuiltinFolding.cpp" />
     <ClCompile Include="src\Luau\Builtins.cpp" />
     <ClCompile Include="src\Luau\BytecodeBuilder.cpp" />
+    <ClCompile Include="src\Luau\BytecodeDump.cpp" />
     <ClCompile Include="src\Luau\Compiler.cpp" />
     <ClCompile Include="src\Luau\Confusables.cpp" />
     <ClCompile Include="src\Luau\ConstantFolding.cpp" />

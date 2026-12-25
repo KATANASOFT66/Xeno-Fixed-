@@ -2,13 +2,25 @@
 #pragma once
 
 #include "Luau/Bytecode.h"
-#include "Luau/DenseHash2.h"
+#include "Luau/DenseHash.h"
 #include "Luau/StringUtils.h"
 
 #include <string>
 
 namespace Luau
 {
+
+static const uint32_t kMaxRegisterCount = 255;
+static const uint32_t kMaxUpvalueCount = 200;
+static const uint32_t kMaxLocalCount = 200;
+static const uint32_t kMaxInstructionCount = 1'000'000'000;
+
+static const uint8_t kInvalidReg = 255;
+
+static const uint32_t kMaxConstantCount = 1 << 23;
+static const uint32_t kMaxClosureCount = 1 << 15;
+
+static const int kMaxJumpDistance = 1 << 23;
 
 class BytecodeEncoder
 {
@@ -51,11 +63,14 @@ public:
     struct ClassShape
     {
         int32_t className;
+        uint8_t numPrivateInstanceProps = 0;
+        uint8_t numPrivateStaticProps = 0;
+        // We only keep names for public properties. Private fields are indexed by their statically determined offsets
         std::vector<int32_t> propertyNames;
         std::vector<int32_t> methodNames;
     };
 
-    BytecodeBuilder(BytecodeEncoder* encoder = 0);
+    BytecodeBuilder(BytecodeEncoder* encoder = nullptr);
     virtual ~BytecodeBuilder() = default;
 
     uint32_t beginFunction(uint8_t numparams, bool isvararg = false);
@@ -66,7 +81,6 @@ public:
     int32_t addConstantNil();
     int32_t addConstantBoolean(bool value);
     int32_t addConstantNumber(double value);
-    int32_t addConstantInteger(int64_t value);
     int32_t addConstantVectorf(float x, float y, float z, float w);
     int32_t addConstantVectord(double x, double y, double z, double w);
     int32_t addConstantString(StringRef value);
@@ -74,7 +88,8 @@ public:
     int32_t addConstantTable(const TableShape& shape);
     int32_t addConstantClosure(uint32_t fid);
 
-    uint32_t addFbSlot(LuauFeedbackType t);
+    uint32_t addCallTargetSlot(uint32_t pc);
+    uint32_t addConstructSlot(uint32_t shapecid);
 
     int16_t addChildFunction(uint32_t fid);
     int32_t addClassShape(ClassShape shape);
@@ -85,6 +100,7 @@ public:
     void emitAux(uint32_t aux);
 
     void undoEmit(LuauOpcode op);
+    unsigned lastInstruction();
 
     size_t emitLabel();
 
@@ -94,7 +110,7 @@ public:
     void patchAux(size_t targetAux, int32_t newValue);
 
     void foldJumps();
-    std::vector<uint32_t> expandJumps();
+    std::vector<uint32_t> expandJumps(bool& hasLongJumpError);
 
     void setFunctionTypeInfo(std::string value);
     void pushLocalTypeInfo(LuauBytecodeType type, uint8_t reg, uint32_t startpc, uint32_t endpc);
@@ -193,7 +209,6 @@ protected:
             Type_Nil,
             Type_Boolean,
             Type_Number,
-            Type_Integer,
             Type_Vectorf,
             Type_Vectord,
             Type_String,
@@ -208,7 +223,6 @@ protected:
         {
             bool valueBoolean;
             double valueNumber;
-            int64_t valueInteger64;
             float valueVectorf[4];
             double valueVectord[4];
             unsigned int valueString; // index into string table
@@ -323,13 +337,31 @@ protected:
     std::vector<TableShape> tableShapes;
     std::vector<ClassShape> classShapes;
 
-    std::vector<uint32_t> fbSlots;
+    struct FeedbackSlot
+    {
+        LuauFeedbackType kind;
+
+        union
+        {
+            struct
+            {
+                uint32_t pc;
+            } callTarget;
+
+            struct
+            {
+                uint32_t shape;
+            } construct;
+        };
+    };
+
+    std::vector<FeedbackSlot> fbSlots;
 
     bool hasLongJumps = false;
 
-    DenseHashMap2<ConstantKey, int32_t, ConstantKeyHash> constantMap;
-    DenseHashMap2<TableShape, int32_t, TableShapeHash> tableShapeMap;
-    DenseHashMap2<uint32_t, int16_t> protoMap;
+    DenseHashMap<ConstantKey, int32_t, ConstantKeyHash> constantMap;
+    DenseHashMap<TableShape, int32_t, TableShapeHash> tableShapeMap;
+    DenseHashMap<uint32_t, int16_t> protoMap;
 
     int debugLine = 0;
 
@@ -341,7 +373,7 @@ protected:
 
     std::vector<UserdataType> userdataTypes;
 
-    DenseHashMap2<StringRef, unsigned int, StringRefHash> stringTable;
+    DenseHashMap<StringRef, unsigned int, StringRefHash> stringTable;
     std::vector<StringRef> debugStrings;
 
     std::vector<std::pair<uint32_t, uint32_t>> debugRemarks;
@@ -361,6 +393,7 @@ protected:
     void validate() const;
     void validateInstructions() const;
     void validateVariadic() const;
+    void validateCaptures() const;
     virtual void validateConst(int32_t cid) const;
     virtual void validateConst(int32_t cid, Constant::Type constType) const;
     virtual uint8_t validateProto(int32_t pid) const;

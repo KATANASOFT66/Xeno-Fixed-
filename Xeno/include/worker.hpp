@@ -28,7 +28,7 @@
 
 
 namespace offsets {
-    inline constexpr const char* ClientVersion = "0.751.0.7511602";
+    inline constexpr const char* ClientVersion = "0.751.0.7511605";
 
     
     constexpr std::uint64_t This = 0x8;
@@ -59,7 +59,7 @@ namespace offsets {
 
     
     constexpr std::uint64_t RequireBypass = 0xB58;
-    constexpr std::uint64_t TaskScheduler = 0x939d9e8;
+    constexpr std::uint64_t TaskScheduler = 0x939D9D8;
     constexpr std::uint64_t JobsStart = 0xc8;
     constexpr std::uint64_t JobsEnd = 0xd0;
     constexpr std::uint64_t JobName = 0x18;
@@ -68,14 +68,15 @@ namespace offsets {
     constexpr std::uint64_t InstanceFacet = 0x1f0;
 
     
-    constexpr std::uint64_t FakeDatamodelPointer = 0x940d350;
+    constexpr std::uint64_t FakeDatamodelPointer = 0x940D340;
+    constexpr std::uint64_t FakeDatamodelPointerLegacy = 0x940D350;
     constexpr std::uint64_t FakeToRealDatamodel = 0x1f0;
     constexpr std::uint64_t FakeToRealDatamodelEclipse = 0x1f8;
 
     
-    constexpr std::uint64_t GetLuaStateForInstance = 0x2018BE0;
-    constexpr std::uint64_t LuaVmLoad = 0x200d1b0;
-    constexpr std::uint64_t TaskDefer = 0x21abea0;
+    constexpr std::uint64_t GetLuaStateForInstance = 0x2019230;
+    constexpr std::uint64_t LuaVmLoad = 0x200D800;
+    constexpr std::uint64_t TaskDefer = 0x21AC4F0;
     constexpr std::uint64_t LuaTop = 0x18;    
     constexpr std::uint64_t LuaStackLast = 0x28;
     constexpr std::uint64_t LuaBase = 0x30;
@@ -97,8 +98,27 @@ namespace offsets {
     constexpr std::uint64_t ExtraIdentity = 0x58;
     constexpr std::uint64_t ExtraCapabilities = 0x80;
     
-    constexpr std::uint64_t ClientApplyDmTrackingCapabilities = 0x86aeb10;
-    constexpr std::uint64_t ClientScriptTimeoutValueMsec = 0x870DB38;
+    constexpr std::uint64_t ClientApplyDmTrackingCapabilities = 0x86AEB10;
+    constexpr std::uint64_t ClientScriptTimeoutValueMsec = 0x870DB28;
+    constexpr std::uint64_t ClientScriptTimeoutValueMsecLegacy = 0x870DB38;
+
+    
+    constexpr std::uint64_t ClassDescriptorGetProperty = 0x1DEB430;
+    constexpr std::uint64_t ClassDescriptorGetPropertyData = 0x1DEE5D0;
+    constexpr std::uint64_t ClassDescriptorGetPropertyDataHash = 0x34F6EE0;
+    constexpr std::uint64_t PropertyDescriptorName = 0x8;
+    constexpr std::uint64_t PropertyDescriptorReadCapabilities = 0x38;
+    constexpr std::uint64_t PropertyDescriptorBitFlags = 0xB4;
+    constexpr std::uint64_t PropertiesCallbackThreadOffset = 0x28;
+    constexpr std::uint64_t PropertiesFunctionRefIdOffset = 0x34;
+    constexpr std::uint64_t PropertiesLuaStateGlobalOffset = 0x20;
+    constexpr std::uint64_t ReflectionVariantFromLua = 0x1F67710;
+    constexpr std::uint64_t ReflectionVariantToLua = 0x1F6A920;
+    constexpr std::uint64_t ReflectionVariantDestroy = 0x7F4740;
+    constexpr std::uint64_t ReflectionSharedStringFromString = 0x4FB3B80;
+    constexpr std::uint64_t ReflectionCastArgs = 0x1F67800;
+    constexpr std::uint64_t PropertyValueOperatorDelete = 0x4F938F0;
+    constexpr std::uint64_t PropertyValueAssetContentMapDtor = 0xCB6060;
     constexpr std::uint64_t ProtoNested = 0x18;   
     constexpr std::uint64_t ProtoSizeP = 0xB4;    
     constexpr std::uint64_t ProtoUserdata = 0x70; 
@@ -128,6 +148,7 @@ namespace offsets {
     constexpr std::uint64_t ProtoNups = 0x5;         
     constexpr std::uint64_t ProtoMaxStackSize = 0x4;
     constexpr std::uint64_t ProtoDebugName = 0x40;
+    constexpr std::uint64_t ProtoLineDefined = 0xA0;
     constexpr std::uint64_t ProtoK = 0x48;
     constexpr std::uint64_t ProtoCode = 0x50;
     constexpr std::uint64_t ProtoSizeCode = 0xB0;
@@ -172,7 +193,7 @@ namespace offsets {
     constexpr std::uint64_t TableArray = 0x28;       
     constexpr std::uint64_t GlobalRegistry = 0x620;  
     constexpr std::uint64_t GlobalMainThread = 0x1E8; 
-    constexpr std::uint64_t PushInstance = 0x1ffd5a0;
+    constexpr std::uint64_t PushInstance = 0x1FFDBF0;
     
     
     constexpr std::uint64_t LuaNamecall = 0x68;    
@@ -188,10 +209,10 @@ namespace offsets {
     constexpr std::uint64_t SlotThread = 0x28;
     constexpr std::uint64_t SlotFunctionId = 0x34;
     constexpr std::uint64_t SlotWeakObjectRef = 0x68;
-    constexpr std::uint64_t FireMouseClick = 0x47306e0;
-    constexpr std::uint64_t FireRightMouseClick = 0x4730880;
-    constexpr std::uint64_t FireMouseHoverEnter = 0x4731c50;
-    constexpr std::uint64_t FireMouseHoverLeave = 0x4731df0;
+    constexpr std::uint64_t FireMouseClick = 0x4730E40;
+    constexpr std::uint64_t FireRightMouseClick = 0x4730FE0;
+    constexpr std::uint64_t FireMouseHoverEnter = 0x47323B0;
+    constexpr std::uint64_t FireMouseHoverLeave = 0x4732550;
 
     
     
@@ -405,8 +426,10 @@ private:
     HANDLE handle;
     std::uintptr_t RenderView{};
     mutable std::uintptr_t m_moduleBase = 0;
+    mutable std::uintptr_t m_dataModel = 0;
     mutable std::uintptr_t m_fakeDataModel = 0;
     mutable std::uint64_t m_fakeToRealField = 0;
+    mutable std::uintptr_t m_fakeDataModelSlot = 0;
     mutable std::uintptr_t m_scriptContext = 0;
     mutable std::uintptr_t m_luaState = 0;
     mutable std::uintptr_t m_capsRemote = 0;

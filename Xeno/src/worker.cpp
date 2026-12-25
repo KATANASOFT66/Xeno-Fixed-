@@ -222,14 +222,79 @@ std::uintptr_t RBXClient::ModuleBase() const {
     return m_moduleBase;
 }
 
+static bool rbPlausibleInstancePointer(std::uintptr_t address) {
+    return address >= 0x10000 && address < 0x7fffffffffffULL && (address & 7) == 0;
+}
+
+static bool rbInstanceClassNameIs(HANDLE handle, std::uintptr_t instance, const char* className) {
+    if (!rbPlausibleInstancePointer(instance))
+        return false;
+    const std::uintptr_t classDescriptor = read_memory<std::uintptr_t>(instance + offsets::ClassDescriptor, handle);
+    if (!rbPlausibleInstancePointer(classDescriptor))
+        return false;
+    const std::uintptr_t nameObject = read_memory<std::uintptr_t>(classDescriptor + offsets::ClassName, handle);
+    if (!rbPlausibleInstancePointer(nameObject))
+        return false;
+    return functions::ReadRobloxString(nameObject, handle) == className;
+}
+
+static std::uintptr_t rbNormalizeScriptContext(HANDLE handle, std::uintptr_t owner) {
+    if (!owner)
+        return 0;
+    if (rbInstanceClassNameIs(handle, owner, "ScriptContext"))
+        return owner;
+    if (owner > offsets::InstanceFacet) {
+        const std::uintptr_t candidate = owner - offsets::InstanceFacet;
+        if (rbInstanceClassNameIs(handle, candidate, "ScriptContext"))
+            return candidate;
+    }
+    return 0;
+}
+
+static std::uintptr_t rbFindScriptContextViaScheduler(HANDLE handle, std::uintptr_t base) {
+    if (!base)
+        return 0;
+    const std::uintptr_t scheduler = read_memory<std::uintptr_t>(base + offsets::TaskScheduler, handle);
+    if (!rbPlausibleInstancePointer(scheduler))
+        return 0;
+    const std::uintptr_t begin = read_memory<std::uintptr_t>(scheduler + offsets::JobsStart, handle);
+    const std::uintptr_t end = read_memory<std::uintptr_t>(scheduler + offsets::JobsEnd, handle);
+    if (begin == 0 || end <= begin || (end - begin) % 0x10 != 0 || (end - begin) / 0x10 > 0x10000)
+        return 0;
+    for (std::uintptr_t entry = begin; entry < end; entry += 0x10) {
+        const std::uintptr_t job = read_memory<std::uintptr_t>(entry, handle);
+        if (!rbPlausibleInstancePointer(job))
+            continue;
+        bool isScriptJob = false;
+        for (std::uint64_t field : { offsets::JobName, offsets::JobTypeName }) {
+            if (functions::ReadRobloxString(job + field, handle).find("WaitingHybridScriptsJob") != std::string::npos) {
+                isScriptJob = true;
+                break;
+            }
+        }
+        if (!isScriptJob)
+            continue;
+        const std::uintptr_t owner = read_memory<std::uintptr_t>(job + offsets::JobScriptContext, handle);
+        if (std::uintptr_t scriptContext = rbNormalizeScriptContext(handle, owner))
+            return scriptContext;
+    }
+    return 0;
+}
+
 bool RBXClient::DataModelMatches(std::uintptr_t dataModel) const {
-    if (dataModel == 0 || m_fakeDataModel == 0 || m_fakeToRealField == 0)
+    if (dataModel == 0)
+        return false;
+    if (m_dataModel != 0 && dataModel == m_dataModel)
+        return rbInstanceClassNameIs(handle, dataModel, "DataModel");
+    if (m_fakeDataModel == 0 || m_fakeToRealField == 0)
         return false;
     const std::uintptr_t base = ModuleBase();
     if (base == 0)
         return false;
-    return read_memory<std::uintptr_t>(base + offsets::FakeDatamodelPointer, handle) == m_fakeDataModel
-        && read_memory<std::uintptr_t>(m_fakeDataModel + m_fakeToRealField, handle) == dataModel;
+    if (m_fakeDataModelSlot != 0 &&
+        read_memory<std::uintptr_t>(base + m_fakeDataModelSlot, handle) != m_fakeDataModel)
+        return false;
+    return read_memory<std::uintptr_t>(m_fakeDataModel + m_fakeToRealField, handle) == dataModel;
 }
 
 std::uintptr_t RBXClient::FetchDataModel() const {
@@ -239,89 +304,89 @@ std::uintptr_t RBXClient::FetchDataModel() const {
         return 0;
     }
 
-    const std::uintptr_t fake = read_memory<std::uintptr_t>(base + offsets::FakeDatamodelPointer, handle);
-    if (fake == 0) {
-        std::cerr << "Could not read fake DataModel\n";
-        return 0;
-    }
-
-    
-    
-    for (std::uint64_t field : { offsets::FakeToRealDatamodel, offsets::FakeToRealDatamodelEclipse }) {
-        const std::uintptr_t real = read_memory<std::uintptr_t>(fake + field, handle);
-        if (real == 0)
-            continue;
-        if (Instance(real, handle).ClassName() != "DataModel")
-            continue;
-        if (read_memory<std::uintptr_t>(base + offsets::FakeDatamodelPointer, handle) != fake ||
-            read_memory<std::uintptr_t>(fake + field, handle) != real) {
-            std::cerr << "DataModel changed while resolving instances\n";
+    auto tryFakeSlot = [&](std::uint64_t slot) -> std::uintptr_t {
+        const std::uintptr_t fake = read_memory<std::uintptr_t>(base + slot, handle);
+        if (!rbPlausibleInstancePointer(fake))
             return 0;
+        for (std::uint64_t field : { offsets::FakeToRealDatamodel, offsets::FakeToRealDatamodelEclipse }) {
+            const std::uintptr_t real = read_memory<std::uintptr_t>(fake + field, handle);
+            if (!rbPlausibleInstancePointer(real) || !rbInstanceClassNameIs(handle, real, "DataModel"))
+                continue;
+            if (read_memory<std::uintptr_t>(base + slot, handle) != fake ||
+                read_memory<std::uintptr_t>(fake + field, handle) != real)
+                continue;
+            m_fakeDataModel = fake;
+            m_fakeToRealField = field;
+            m_fakeDataModelSlot = slot;
+            m_dataModel = real;
+            return real;
         }
-        m_fakeDataModel = fake;
-        m_fakeToRealField = field;
-        return real;
+        return 0;
+    };
+
+    for (std::uint64_t slot : { std::uint64_t(offsets::FakeDatamodelPointer), std::uint64_t(offsets::FakeDatamodelPointerLegacy) }) {
+        if (std::uintptr_t real = tryFakeSlot(slot))
+            return real;
     }
 
-    std::cerr << "Could not fetch DataModel (fake+0x1f0/0x1f8 candidates rejected)\n";
+    
+    for (std::int64_t delta = -0x4000; delta <= 0x4000; delta += 8) {
+        if (delta == 0)
+            continue;
+        const std::uint64_t slot = static_cast<std::uint64_t>(static_cast<std::int64_t>(offsets::FakeDatamodelPointer) + delta);
+        if (std::uintptr_t real = tryFakeSlot(slot))
+            return real;
+    }
+
+    
+    if (std::uintptr_t scriptContext = rbFindScriptContextViaScheduler(handle, base)) {
+        m_scriptContext = scriptContext;
+        std::uintptr_t current = read_memory<std::uintptr_t>(scriptContext + offsets::Parent, handle);
+        for (int depth = 0; depth < 16 && rbPlausibleInstancePointer(current); ++depth) {
+            if (rbInstanceClassNameIs(handle, current, "DataModel")) {
+                m_dataModel = current;
+                return current;
+            }
+            const std::uintptr_t parent = read_memory<std::uintptr_t>(current + offsets::Parent, handle);
+            if (parent == current)
+                break;
+            current = parent;
+        }
+    }
+
+    if (m_dataModel != 0 && rbInstanceClassNameIs(handle, m_dataModel, "DataModel"))
+        return m_dataModel;
+
+    std::cerr << "Could not fetch DataModel (fake slots and scheduler fallback failed)\n";
     return 0;
 }
 
 std::uintptr_t RBXClient::GetScriptContext() const {
-    if (m_scriptContext != 0)
+    if (m_scriptContext != 0 && rbInstanceClassNameIs(handle, m_scriptContext, "ScriptContext"))
         return m_scriptContext;
 
+    const std::uintptr_t base = ModuleBase();
     const std::uintptr_t dataModel = FetchDataModel();
-    if (dataModel == 0)
-        return 0;
-
-    Instance model(dataModel, handle);
-    
-    
-    for (const char* name : { "Script Context", "ScriptContext" }) {
-        if (std::uintptr_t child = model.FindFirstChildAddress(name)) {
+    if (dataModel != 0) {
+        Instance model(dataModel, handle);
+        for (const char* name : { "Script Context", "ScriptContext" }) {
+            if (std::uintptr_t child = model.FindFirstChildAddress(name)) {
+                if (rbInstanceClassNameIs(handle, child, "ScriptContext")) {
+                    m_scriptContext = child;
+                    return child;
+                }
+            }
+        }
+        if (std::uintptr_t child = model.FindFirstChildOfClassAddress("ScriptContext")) {
             m_scriptContext = child;
             return child;
         }
     }
-    if (std::uintptr_t child = model.FindFirstChildOfClassAddress("ScriptContext")) {
-        m_scriptContext = child;
-        return child;
-    }
 
     
-    const std::uintptr_t base = ModuleBase();
-    const std::uintptr_t scheduler = base ? read_memory<std::uintptr_t>(base + offsets::TaskScheduler, handle) : 0;
-    if (scheduler != 0) {
-        const std::uintptr_t begin = read_memory<std::uintptr_t>(scheduler + offsets::JobsStart, handle);
-        const std::uintptr_t end = read_memory<std::uintptr_t>(scheduler + offsets::JobsEnd, handle);
-        if (begin != 0 && end > begin && (end - begin) % 0x10 == 0 && (end - begin) / 0x10 <= 0x10000) {
-            for (std::uintptr_t entry = begin; entry < end; entry += 0x10) {
-                const std::uintptr_t job = read_memory<std::uintptr_t>(entry, handle);
-                if (job == 0)
-                    continue;
-                bool isScriptJob = false;
-                for (std::uint64_t field : { offsets::JobName, offsets::JobTypeName }) {
-                    if (functions::ReadRobloxString(job + field, handle).find("WaitingHybridScriptsJob") != std::string::npos) {
-                        isScriptJob = true;
-                        break;
-                    }
-                }
-                if (!isScriptJob)
-                    continue;
-                const std::uintptr_t owner = read_memory<std::uintptr_t>(job + offsets::JobScriptContext, handle);
-                if (owner == 0)
-                    continue;
-                if (owner > offsets::InstanceFacet && Instance(owner - offsets::InstanceFacet, handle).ClassName() == "ScriptContext") {
-                    m_scriptContext = owner - offsets::InstanceFacet;
-                    return m_scriptContext;
-                }
-                if (Instance(owner, handle).ClassName() == "ScriptContext") {
-                    m_scriptContext = owner;
-                    return owner;
-                }
-            }
-        }
+    if (std::uintptr_t scriptContext = rbFindScriptContextViaScheduler(handle, base)) {
+        m_scriptContext = scriptContext;
+        return scriptContext;
     }
 
     std::cerr << "ScriptContext not found in DataModel children or scheduler jobs\n";
@@ -366,43 +431,39 @@ bool RBXClient::ExtendScriptTimeout() const {
     const std::uintptr_t base = ModuleBase();
     if (base == 0 || handle == nullptr)
         return false;
-    const std::uintptr_t address = base + offsets::ClientScriptTimeoutValueMsec;
-    std::int32_t current = 0;
-    SIZE_T read = 0;
-    if (!ReadProcessMemory(handle, reinterpret_cast<LPCVOID>(address), &current, sizeof(current), &read) || read != sizeof(current)) {
-        std::cerr << "[!] Could not read ClientScriptTimeoutValueMsec\n";
-        return false;
-    }
-    std::cout << "[+] ClientScriptTimeoutValueMsec = " << current << " ms\n";
-    std::int32_t extended = 900000;
-    if (current <= 0 || current > 3600000) {
-        std::cerr << "[!] ClientScriptTimeoutValueMsec looks invalid, not touching it\n";
-        return false;
-    }
-    if (current >= extended)
-        return true;
-    SIZE_T written = 0;
-    if (NtWriteVirtualMemory(handle, reinterpret_cast<PVOID>(address), &extended, sizeof(extended), &written) != 0 || written != sizeof(extended)) {
-        DWORD oldProtection = 0;
-        if (!VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(extended), PAGE_READWRITE, &oldProtection)) {
-            std::cerr << "[!] Could not change protection of ClientScriptTimeoutValueMsec\n";
-            return false;
+    const std::int32_t extended = 900000;
+    for (const std::uint64_t relative : { std::uint64_t(offsets::ClientScriptTimeoutValueMsec), std::uint64_t(offsets::ClientScriptTimeoutValueMsecLegacy) }) {
+        const std::uintptr_t address = base + relative;
+        std::int32_t current = 0;
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(handle, reinterpret_cast<LPCVOID>(address), &current, sizeof(current), &got) || got != sizeof(current))
+            continue;
+        
+        if (current <= 0 || current > 3600000)
+            continue;
+        if (current >= extended)
+            return true;
+        SIZE_T written = 0;
+        if (NtWriteVirtualMemory(handle, reinterpret_cast<PVOID>(address), const_cast<std::int32_t*>(&extended), sizeof(extended), &written) != 0 || written != sizeof(extended)) {
+            DWORD oldProtection = 0;
+            if (!VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(extended), PAGE_READWRITE, &oldProtection))
+                continue;
+            written = 0;
+            const bool ok = NtWriteVirtualMemory(handle, reinterpret_cast<PVOID>(address), const_cast<std::int32_t*>(&extended), sizeof(extended), &written) == 0 && written == sizeof(extended);
+            DWORD ignored = 0;
+            VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(extended), oldProtection, &ignored);
+            if (!ok)
+                continue;
         }
-        written = 0;
-        const bool ok = NtWriteVirtualMemory(handle, reinterpret_cast<PVOID>(address), &extended, sizeof(extended), &written) == 0 && written == sizeof(extended);
-        DWORD ignored = 0;
-        VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(extended), oldProtection, &ignored);
-        if (!ok) {
-            std::cerr << "[!] Could not write ClientScriptTimeoutValueMsec\n";
-            return false;
+        std::int32_t verify = 0;
+        SIZE_T readBack = 0;
+        if (ReadProcessMemory(handle, reinterpret_cast<LPCVOID>(address), &verify, sizeof(verify), &readBack) && readBack == sizeof(verify) && verify == extended) {
+            std::cout << "[+] ClientScriptTimeoutValueMsec = " << current << " ms -> " << extended << " ms\n";
+            return true;
         }
     }
-    std::int32_t verify = 0;
-    SIZE_T got = 0;
-    const bool done = ReadProcessMemory(handle, reinterpret_cast<LPCVOID>(address), &verify, sizeof(verify), &got) && got == sizeof(verify) && verify == extended;
-    if (done)
-        std::cout << "[+] ClientScriptTimeoutValueMsec extended to " << extended << " ms\n";
-    return done;
+    
+    return false;
 }
 
 bool PatchDmTrackingCapabilitiesForProcess(DWORD processID) {
@@ -1628,6 +1689,332 @@ static std::uintptr_t miscGlobalState(HANDLE handle, std::uintptr_t state)
 
 
 
+static bool miscPlausibleAddress(std::uintptr_t value)
+{
+    return value >= 0x10000 && value < 0x7fffffffffffULL;
+}
+
+static bool miscReadCStringText(HANDLE handle, std::uintptr_t address, std::string& out)
+{
+    out.clear();
+    if (!miscPlausibleAddress(address))
+        return false;
+    std::array<char, 96> buffer{};
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(handle, reinterpret_cast<LPCVOID>(address), buffer.data(), buffer.size(), &got) || got == 0)
+        return false;
+    size_t length = 0;
+    while (length < got && buffer[length] != '\0') {
+        const unsigned char ch = static_cast<unsigned char>(buffer[length]);
+        if (ch < 0x20 || ch > 0x7E)
+            return false;
+        ++length;
+    }
+    if (length == 0 || length > 64)
+        return false;
+    out.assign(buffer.data(), length);
+    return true;
+}
+
+static bool miscReadStringObjectText(HANDLE handle, std::uintptr_t pointer, std::string& out)
+{
+    out.clear();
+    if (!miscValidPtr(pointer))
+        return false;
+    const std::uint64_t length = miscRead<std::uint64_t>(handle, pointer + 0x10);
+    const std::uint64_t capacity = miscRead<std::uint64_t>(handle, pointer + 0x18);
+    if (length == 0 || length > 256 || capacity > 0x100000)
+        return false;
+    if (capacity != 0 && capacity < length)
+        return false;
+    std::uintptr_t buffer = pointer;
+    if (capacity >= 16) {
+        buffer = miscRead<std::uintptr_t>(handle, pointer);
+        if (!miscPlausibleAddress(buffer))
+            return false;
+    }
+    std::string text(static_cast<size_t>(length), '\0');
+    if (!miscReadBytes(handle, buffer, text.data(), text.size()))
+        return false;
+    for (unsigned char ch : text)
+        if (ch < 0x20 || ch > 0x7E)
+            return false;
+    out = std::move(text);
+    return true;
+}
+
+static std::string miscReadNamedStringField(HANDLE handle, std::uintptr_t object, std::uint64_t fieldOffset)
+{
+    if (!miscValidPtr(object))
+        return {};
+    const std::uintptr_t field = object + fieldOffset;
+    const std::uintptr_t pointer = miscRead<std::uintptr_t>(handle, field);
+    std::string text;
+    if (miscPlausibleAddress(pointer)) {
+        if (miscReadStringObjectText(handle, pointer, text))
+            return text;
+        if (miscReadCStringText(handle, pointer, text))
+            return text;
+    }
+    if (miscReadStringObjectText(handle, field, text))
+        return text;
+    if (miscReadCStringText(handle, field, text))
+        return text;
+    return {};
+}
+
+static std::string miscDescriptorName(HANDLE handle, std::uintptr_t descriptor)
+{
+    return miscReadNamedStringField(handle, descriptor, offsets::PropertyDescriptorName);
+}
+
+struct MiscPropertyEntry
+{
+    std::uintptr_t descriptor = 0;
+    std::string name;
+};
+
+struct MiscPropertyLayout
+{
+    bool valid = false;
+    std::uintptr_t list = 0;
+    size_t count = 0;
+    size_t stride = 8;
+    bool indirect = true;
+    std::vector<MiscPropertyEntry> entries;
+};
+
+static std::mutex g_miscPropertyCacheMutex;
+static DWORD g_miscPropertyCachePid = 0;
+static std::unordered_map<std::uintptr_t, std::shared_ptr<const MiscPropertyLayout>> g_miscPropertyCache;
+
+static size_t miscProbePropertyLayout(HANDLE handle, std::uintptr_t list, bool indirect, size_t stride, size_t count)
+{
+    if (!miscValidPtr(list) || count == 0 || count > 0x1000 || stride < 8 || stride > 0x400)
+        return 0;
+    const size_t check = count < 12 ? count : 12;
+    size_t named = 0;
+    for (size_t index = 0; index < check; ++index) {
+        const std::uintptr_t descriptor = indirect
+            ? miscRead<std::uintptr_t>(handle, list + index * stride)
+            : list + index * stride;
+        if (!miscValidPtr(descriptor))
+            continue;
+        if (!miscDescriptorName(handle, descriptor).empty())
+            ++named;
+    }
+    return named;
+}
+
+static bool miscDetectPropertyLayout(HANDLE handle, std::uintptr_t classDescriptor, MiscPropertyLayout& result)
+{
+    if (!miscValidPtr(classDescriptor))
+        return false;
+
+    static constexpr std::uint64_t listOffsets[] = {
+        0x28, 0x30, 0x20, 0x38, 0x40, 0x48, 0x50, 0x58,
+        0x60, 0x68, 0x70, 0x78, 0x18, 0x10
+    };
+    static constexpr size_t inlineStrides[] = {
+        0xB8, 0xC0, 0xC8, 0xD0, 0xA8, 0xB0, 0xA0, 0xD8,
+        0xE0, 0xE8, 0xF0, 0xF8, 0x100, 0x98, 0x90, 0x88,
+        0x80, 0x78, 0x70
+    };
+
+    size_t bestNamed = 0;
+    MiscPropertyLayout best{};
+
+    auto tryCandidate = [&](std::uintptr_t list, bool indirect, size_t stride, size_t count) {
+        if (count == 0 || count > 0x1000)
+            return;
+        const size_t named = miscProbePropertyLayout(handle, list, indirect, stride, count);
+        if (named > bestNamed) {
+            bestNamed = named;
+            best.valid = true;
+            best.list = list;
+            best.count = count;
+            best.stride = stride;
+            best.indirect = indirect;
+        }
+    };
+
+    auto candidateCounts = [&](std::uintptr_t list, std::uintptr_t second, size_t stride) {
+        std::vector<size_t> counts;
+        if (second > 0 && second <= 0x1000)
+            counts.push_back(static_cast<size_t>(second));
+        if (miscPlausibleAddress(second) && second > list) {
+            const std::uint64_t diff = second - list;
+            if (diff % stride == 0) {
+                const std::uint64_t count = diff / stride;
+                if (count > 0 && count <= 0x1000)
+                    counts.push_back(static_cast<size_t>(count));
+            }
+        }
+        return counts;
+    };
+
+    
+    for (std::uint64_t offset : listOffsets) {
+        const std::uintptr_t list = miscRead<std::uintptr_t>(handle, classDescriptor + offset);
+        if (!miscValidPtr(list))
+            continue;
+        const std::uintptr_t second = miscRead<std::uintptr_t>(handle, classDescriptor + offset + 8);
+        for (size_t stride : { size_t{ 8 }, size_t{ 16 }, size_t{ 24 }, size_t{ 32 } }) {
+            bool hadCounts = false;
+            std::vector<size_t> counts = candidateCounts(list, second, stride);
+            if (counts.empty() && stride == 8) {
+                size_t scanned = 0;
+                for (; scanned < 0x1000; ++scanned) {
+                    const std::uintptr_t descriptor = miscRead<std::uintptr_t>(handle, list + scanned * stride);
+                    if (!miscValidPtr(descriptor) || miscDescriptorName(handle, descriptor).empty())
+                        break;
+                }
+                if (scanned > 0)
+                    counts.push_back(scanned);
+            }
+            for (size_t count : counts) {
+                hadCounts = true;
+                tryCandidate(list, true, stride, count);
+            }
+            if (hadCounts && bestNamed >= 3 && stride >= 16)
+                break;
+        }
+    }
+
+    
+    if (bestNamed < 3) {
+        for (std::uint64_t offset : listOffsets) {
+            const std::uintptr_t list = miscRead<std::uintptr_t>(handle, classDescriptor + offset);
+            if (!miscValidPtr(list))
+                continue;
+            const std::uintptr_t second = miscRead<std::uintptr_t>(handle, classDescriptor + offset + 8);
+            for (size_t stride : inlineStrides) {
+                std::vector<size_t> counts = candidateCounts(list, second, stride);
+                if (counts.empty() && second > 0 && second <= 0x1000)
+                    counts.push_back(static_cast<size_t>(second));
+                for (size_t count : counts)
+                    tryCandidate(list, false, stride, count);
+            }
+        }
+    }
+
+    if (!best.valid || bestNamed == 0)
+        return false;
+
+    best.entries.reserve(best.count);
+    for (size_t index = 0; index < best.count; ++index) {
+        MiscPropertyEntry entry;
+        entry.descriptor = best.indirect
+            ? miscRead<std::uintptr_t>(handle, best.list + index * best.stride)
+            : best.list + index * best.stride;
+        if (miscValidPtr(entry.descriptor))
+            entry.name = miscDescriptorName(handle, entry.descriptor);
+        best.entries.push_back(std::move(entry));
+    }
+    result = std::move(best);
+    result.valid = true;
+    return true;
+}
+
+static std::shared_ptr<const MiscPropertyLayout> miscGetPropertyLayout(HANDLE handle, std::uintptr_t classDescriptor)
+{
+    if (!miscValidPtr(classDescriptor))
+        return nullptr;
+    const DWORD pid = GetProcessId(handle);
+    {
+        std::lock_guard<std::mutex> lock(g_miscPropertyCacheMutex);
+        if (g_miscPropertyCachePid != pid) {
+            g_miscPropertyCache.clear();
+            g_miscPropertyCachePid = pid;
+        }
+        const auto existing = g_miscPropertyCache.find(classDescriptor);
+        if (existing != g_miscPropertyCache.end())
+            return existing->second;
+    }
+
+    auto layout = std::make_shared<MiscPropertyLayout>();
+    miscDetectPropertyLayout(handle, classDescriptor, *layout);
+
+    std::lock_guard<std::mutex> lock(g_miscPropertyCacheMutex);
+    if (g_miscPropertyCachePid != pid) {
+        g_miscPropertyCache.clear();
+        g_miscPropertyCachePid = pid;
+    }
+    if (g_miscPropertyCache.size() < 1024 || layout->valid) {
+        auto inserted = g_miscPropertyCache.emplace(classDescriptor, layout);
+        if (!inserted.second)
+            return inserted.first->second;
+    }
+    return layout;
+}
+
+static bool miscEqualsIgnoreCase(const std::string& left, const std::string& right)
+{
+    if (left.size() != right.size())
+        return false;
+    for (size_t index = 0; index < left.size(); ++index) {
+        unsigned char a = static_cast<unsigned char>(left[index]);
+        unsigned char b = static_cast<unsigned char>(right[index]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b)
+            return false;
+    }
+    return true;
+}
+
+static bool miscPropertyNameMatches(const std::string& descriptorName, const std::string& property)
+{
+    if (descriptorName.find('|') != std::string::npos)
+        return false;
+    return descriptorName == property;
+}
+
+static std::uintptr_t miscFindPropertyDescriptor(HANDLE handle, std::uintptr_t instance, const std::string& property)
+{
+    if (!miscValidPtr(instance))
+        return 0;
+    const std::uintptr_t firstClass = miscRead<std::uintptr_t>(handle, instance + offsets::ClassDescriptor);
+    if (!miscValidPtr(firstClass))
+        return 0;
+
+    std::vector<std::uintptr_t> pending{ firstClass };
+    std::unordered_set<std::uintptr_t> seen;
+    while (!pending.empty() && seen.size() < 128) {
+        const std::uintptr_t classDescriptor = pending.back();
+        pending.pop_back();
+        if (!seen.insert(classDescriptor).second)
+            continue;
+
+        const auto layout = miscGetPropertyLayout(handle, classDescriptor);
+        if (layout && layout->valid) {
+            for (const MiscPropertyEntry& entry : layout->entries) {
+                if (!entry.descriptor || entry.name.empty())
+                    continue;
+                if (miscPropertyNameMatches(entry.name, property))
+                    return entry.descriptor;
+            }
+        }
+
+        for (std::uint64_t field = 0; field <= 0x1F8; field += 8) {
+            const std::uintptr_t candidate = miscRead<std::uintptr_t>(handle, classDescriptor + field);
+            if (!miscValidPtr(candidate) || candidate == classDescriptor || seen.find(candidate) != seen.end())
+                continue;
+            // Real ClassDescriptors keep a self pointer at +0x60; this filters
+            // arbitrary object pointers that happen to look like class descriptors.
+            if (miscRead<std::uintptr_t>(handle, candidate + 0x60) != candidate)
+                continue;
+            const std::string className = miscReadNamedStringField(handle, candidate, offsets::ClassName);
+            if (className.size() < 2 || className.size() > 64)
+                continue;
+            pending.push_back(candidate);
+        }
+    }
+    return 0;
+}
+
+
+
 static bool miscSetProtoCaps(HANDLE handle, std::uintptr_t capsRemote, std::uintptr_t rootProto)
 {
     if (!rootProto)
@@ -2199,6 +2586,209 @@ static std::uintptr_t miscRegistryValue(HANDLE handle, std::uintptr_t state, int
     return miscValidPtr(value) && miscRead<uint8_t>(handle, value) == expectedTag ? value : 0;
 }
 
+static int miscClosureValueScore(HANDLE handle, std::uintptr_t closure)
+{
+    if (!miscValidPtr(closure) || miscRead<uint8_t>(handle, closure) != offsets::TValueFunctionTag)
+        return -1;
+    return miscRead<uint8_t>(handle, closure + offsets::ClosureIsC) == 0 ? 4 : 1;
+}
+
+static bool miscResolveCallbackStruct(HANDLE handle, std::uintptr_t state, std::uintptr_t globalState,
+    std::int32_t reference, std::uintptr_t thread, std::uintptr_t stateField,
+    std::uintptr_t& closureOut, int& scoreOut)
+{
+    if (reference <= 0 || reference > 1000000)
+        return false;
+    if (!miscValidPtr(thread) || miscRead<uint8_t>(handle, thread) != offsets::TagThread)
+        return false;
+    std::uintptr_t candidates[4] = { state, 0, 0, 0 };
+    size_t count = 1;
+    auto addState = [&](std::uintptr_t candidate) {
+        if (!miscValidPtr(candidate))
+            return;
+        for (size_t i = 0; i < count; ++i)
+            if (candidates[i] == candidate)
+                return;
+        if (count < 4)
+            candidates[count++] = candidate;
+    };
+    addState(thread);
+    if (miscValidPtr(stateField) && miscRead<uint8_t>(handle, stateField) == offsets::TagThread)
+        addState(stateField);
+    if (miscValidPtr(globalState)) {
+        const std::uintptr_t mainThread = miscRead<std::uintptr_t>(handle, globalState + offsets::GlobalMainThread);
+        if (miscValidPtr(mainThread) && miscRead<uint8_t>(handle, mainThread) == offsets::TagThread)
+            addState(mainThread);
+    }
+    std::uintptr_t closure = 0;
+    for (size_t i = 0; i < count && !closure; ++i)
+        closure = miscRegistryValue(handle, candidates[i], reference, offsets::TValueFunctionTag);
+    if (!closure)
+        return false;
+    const int score = miscClosureValueScore(handle, closure);
+    if (score < 0)
+        return false;
+    int total = score;
+    if (miscValidPtr(globalState)) {
+        if (miscValidPtr(stateField) && stateField == globalState)
+            total += 3;
+        const std::uintptr_t threadGlobal = miscRead<std::uintptr_t>(handle, thread + offsets::LuaGlobal);
+        if (threadGlobal == globalState)
+            total += 3;
+    }
+    closureOut = closure;
+    scoreOut = total;
+    return true;
+}
+
+static bool miscReadRegionBest(HANDLE handle, std::uintptr_t address, size_t desired, std::vector<uint8_t>& out)
+{
+    out.clear();
+    if (!miscPlausibleAddress(address))
+        return false;
+    static constexpr size_t fallbackSizes[] = { 0x800, 0x600, 0x400, 0x300, 0x200, 0x100, 0x80, 0x40 };
+    if (desired == 0)
+        desired = 0x600;
+    size_t attempts[9] = { desired, 0, 0, 0, 0, 0, 0, 0, 0 };
+    size_t attemptCount = 1;
+    for (size_t size : fallbackSizes) {
+        if (size > desired)
+            continue;
+        bool duplicate = false;
+        for (size_t i = 0; i < attemptCount; ++i)
+            if (attempts[i] == size)
+                duplicate = true;
+        if (!duplicate && attemptCount < 9)
+            attempts[attemptCount++] = size;
+    }
+    for (size_t i = 0; i < attemptCount; ++i) {
+        const size_t size = attempts[i];
+        if (size < 0x38)
+            continue;
+        std::vector<uint8_t> buffer(size);
+        SIZE_T got = 0;
+        if (ReadProcessMemory(handle, reinterpret_cast<LPCVOID>(address), buffer.data(), size, &got) && got == size) {
+            out = std::move(buffer);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void miscConsiderCallbackStruct(HANDLE handle, std::uintptr_t state, std::uintptr_t globalState,
+    std::uintptr_t base, std::uintptr_t& bestClosure, int& bestScore)
+{
+    if (!miscValidPtr(base))
+        return;
+    const std::int32_t reference = miscRead<std::int32_t>(handle, base + offsets::PropertiesFunctionRefIdOffset);
+    if (reference <= 0 || reference > 1000000)
+        return;
+    const std::uintptr_t thread = miscRead<std::uintptr_t>(handle, base + offsets::PropertiesCallbackThreadOffset);
+    if (!miscValidPtr(thread))
+        return;
+    const std::uintptr_t stateField = miscRead<std::uintptr_t>(handle, base + offsets::PropertiesLuaStateGlobalOffset);
+    std::uintptr_t closure = 0;
+    int score = 0;
+    if (!miscResolveCallbackStruct(handle, state, globalState, reference, thread, stateField, closure, score))
+        return;
+    if (score > bestScore) {
+        bestScore = score;
+        bestClosure = closure;
+    }
+}
+
+static std::uintptr_t miscFindCallbackClosure(HANDLE handle, std::uintptr_t state, std::uintptr_t instance)
+{
+    if (!miscValidPtr(state) || !miscValidPtr(instance))
+        return 0;
+    const std::uintptr_t globalState = miscRead<std::uintptr_t>(handle, state + offsets::LuaGlobal);
+    std::uintptr_t bestClosure = 0;
+    int bestScore = -1;
+
+    std::unordered_set<std::uintptr_t> scannedRegions;
+    size_t regionBudget = 96;
+    std::function<void(std::uintptr_t, size_t, int)> scanRegion = [&](std::uintptr_t region, size_t desired, int depth) {
+        if (!miscValidPtr(region) || regionBudget == 0 || !scannedRegions.insert(region).second)
+            return;
+        --regionBudget;
+        std::vector<uint8_t> buffer;
+        if (!miscReadRegionBest(handle, region, desired, buffer) || buffer.size() < 0x38)
+            return;
+
+        for (size_t off = 0; off + 0x38 <= buffer.size(); off += 8) {
+            std::int32_t reference = 0;
+            std::memcpy(&reference, buffer.data() + off + offsets::PropertiesFunctionRefIdOffset, 4);
+            if (reference <= 0 || reference > 1000000)
+                continue;
+            std::uintptr_t thread = 0;
+            std::memcpy(&thread, buffer.data() + off + offsets::PropertiesCallbackThreadOffset, sizeof(thread));
+            if (!miscValidPtr(thread))
+                continue;
+            if (miscRead<uint8_t>(handle, thread) != offsets::TagThread)
+                continue;
+            miscConsiderCallbackStruct(handle, state, globalState, region + off, bestClosure, bestScore);
+        }
+
+        if (depth > 0) {
+            size_t children = 0;
+            const size_t limit = buffer.size() < 0x500 ? buffer.size() : 0x500;
+            for (size_t off = 0; off + sizeof(std::uintptr_t) <= limit && children < 8; off += 8) {
+                std::uintptr_t pointer = 0;
+                std::memcpy(&pointer, buffer.data() + off, sizeof(pointer));
+                if (!miscValidPtr(pointer) || pointer == region || pointer >= 0x7ff000000000ULL)
+                    continue;
+                if (scannedRegions.find(pointer) != scannedRegions.end())
+                    continue;
+                ++children;
+                scanRegion(pointer, 0x300, depth - 1);
+            }
+        }
+    };
+
+    scanRegion(instance, 0x800, 2);
+
+    if (bestClosure == 0) {
+        auto scanValues = [&](std::uintptr_t region, size_t size) {
+            if (!miscValidPtr(region) || size < g_tvalueSize)
+                return;
+            std::vector<uint8_t> buffer;
+            if (!miscReadRegionBest(handle, region, size, buffer))
+                return;
+            for (size_t off = 0; off + g_tvalueSize <= buffer.size(); off += 8) {
+                std::uint32_t tag = 0;
+                std::uintptr_t value = 0;
+                std::memcpy(&tag, buffer.data() + off + g_tvalueValueOff + g_tvalueTagOff, sizeof(tag));
+                if (tag != offsets::TValueFunctionTag)
+                    continue;
+                std::memcpy(&value, buffer.data() + off + g_tvalueValueOff, sizeof(value));
+                const int score = miscClosureValueScore(handle, value);
+                if (score >= 0 && score > bestScore) {
+                    bestScore = score;
+                    bestClosure = value;
+                }
+            }
+        };
+        scanValues(instance, 0x600);
+        if (bestClosure == 0) {
+            std::vector<uint8_t> first;
+            if (miscReadRegionBest(handle, instance, 0x600, first)) {
+                size_t children = 0;
+                for (size_t off = 0; off + 8 <= first.size() && children < 32; off += 8) {
+                    std::uintptr_t pointer = 0;
+                    std::memcpy(&pointer, first.data() + off, sizeof(pointer));
+                    if (!miscValidPtr(pointer) || pointer == instance || pointer >= 0x7ff000000000ULL)
+                        continue;
+                    ++children;
+                    scanValues(pointer, 0x300);
+                    if (bestClosure != 0)
+                        break;
+                }
+            }
+        }
+    }
+    return bestClosure;
+}
+
 static std::uintptr_t miscConnectionFunction(HANDLE handle, std::uintptr_t state, std::uintptr_t weak)
 {
     if (!miscValidPtr(weak))
@@ -2214,10 +2804,10 @@ static bool miscReplaceField(HANDLE handle, std::uintptr_t table, const std::str
     if (!value)
         return false;
     const std::uintptr_t node = miscBridgeNode(handle, table, key, nullptr);
-    return node != 0 && write_memory<std::uintptr_t>(node + g_tvalueValueOff, value, handle) && [&] {
-        (void)expectedTag;
-        return true;
-    }();
+    if (!node)
+        return false;
+    return write_memory<std::uintptr_t>(node + g_tvalueValueOff, value, handle) &&
+        write_memory<uint32_t>(node + g_tvalueValueOff + g_tvalueTagOff, expectedTag, handle);
 }
 
 static std::uintptr_t miscParseHex(const std::string& value)
@@ -2739,6 +3329,33 @@ static bool miscReadScriptBytecode(HANDLE handle, std::uintptr_t instance, const
         if (offset == holderOffset)
             continue;
         if (tryInstance(offset))
+            return true;
+    }
+    return false;
+}
+
+static bool miscReadScriptContainer(HANDLE handle, std::uintptr_t instance, const std::string& className, std::string& containerOut)
+{
+    containerOut.clear();
+    const std::uintptr_t preferred = className == "ModuleScript" ? offsets::ModuleScriptEmbedded : offsets::LocalScriptEmbedded;
+    auto tryHolder = [&](std::uintptr_t offset) -> bool {
+        const std::uintptr_t holder = miscRead<std::uintptr_t>(handle, instance + offset);
+        if (!miscValidPtr(holder))
+            return false;
+        std::string raw;
+        if (!miscReadProtectedString(handle, holder + 0x18, raw) &&
+            !miscReadProtectedString(handle, holder + 0x10, raw))
+            return false;
+        std::string decoded;
+        if (raw.empty() || !miscDecodeHolderPayload(raw, decoded))
+            return false;
+        containerOut = std::move(raw);
+        return true;
+    };
+    if (tryHolder(preferred))
+        return true;
+    for (std::uintptr_t offset = 0x100; offset <= 0x240; offset += sizeof(std::uintptr_t)) {
+        if (offset != preferred && tryHolder(offset))
             return true;
     }
     return false;
@@ -3322,6 +3939,54 @@ static std::uintptr_t miscScanScriptEnvironment(HANDLE handle, std::uintptr_t st
     return found;
 }
 
+static bool miscIsLiveProto(HANDLE handle, std::uintptr_t candidate);
+
+static std::uintptr_t miscFindLiveScriptRoot(HANDLE handle, std::uintptr_t state, std::uintptr_t script)
+{
+    std::uintptr_t found = 0;
+    try {
+        miscWalkLiveObjects(handle, state, [&](std::uintptr_t live, std::uint32_t tag) {
+            if (tag != offsets::TagThread)
+                return true;
+            const std::uintptr_t extra = miscRead<std::uintptr_t>(handle, live + offsets::LuaUserdata);
+            if (!miscValidPtr(extra) || miscRead<std::uintptr_t>(handle, extra + offsets::ExtraScript) != script)
+                return true;
+            const std::uintptr_t reference = miscRead<std::uintptr_t>(handle, extra + offsets::ExtraScriptRef);
+            if (!miscValidPtr(reference) || miscRead<int32_t>(handle, reference + offsets::RefUses) <= 0)
+                return true;
+            const std::uintptr_t first = miscRead<std::uintptr_t>(handle, live + offsets::LuaBaseCi);
+            const std::uintptr_t current = miscRead<std::uintptr_t>(handle, live + offsets::LuaCi);
+            const int32_t capacity = miscRead<int32_t>(handle, live + offsets::LuaSizeCi);
+            const std::uintptr_t stack = miscRead<std::uintptr_t>(handle, live + offsets::LuaStack);
+            const std::uintptr_t last = miscRead<std::uintptr_t>(handle, live + offsets::LuaStackLast);
+            if (!miscValidPtr(first) || current < first || capacity < 1 || capacity > 65536 ||
+                (current - first) % offsets::CallInfoSize || current - first >= size_t(capacity) * offsets::CallInfoSize ||
+                !miscValidPtr(stack) || last < stack + g_tvalueSize)
+                return true;
+            for (std::uintptr_t frame = first; frame <= current; frame += offsets::CallInfoSize) {
+                const std::uintptr_t slot = miscRead<std::uintptr_t>(handle, frame + offsets::CallInfoFunc);
+                if (slot < stack || slot > last - g_tvalueSize ||
+                    miscRead<uint32_t>(handle, slot + g_tvalueTagOff) != offsets::TValueFunctionTag)
+                    continue;
+                const std::uintptr_t closure = miscRead<std::uintptr_t>(handle, slot + g_tvalueValueOff);
+                if (!miscValidPtr(closure) || miscRead<uint8_t>(handle, closure) != offsets::TValueFunctionTag ||
+                    miscRead<uint8_t>(handle, closure + offsets::ClosureIsC) != 0)
+                    continue;
+                const std::uintptr_t proto = miscRead<std::uintptr_t>(handle, closure + offsets::ClosureProto);
+                if (!miscIsLiveProto(handle, proto) ||
+                    miscRead<std::uintptr_t>(handle, frame + offsets::CallInfoProto) != proto ||
+                    miscRead<int32_t>(handle, proto + offsets::ProtoLineDefined) != 0)
+                    continue;
+                found = closure;
+                return false;
+            }
+            return true;
+        }, true);
+    } catch (...) {
+    }
+    return found;
+}
+
 static bool miscIsLiveProto(HANDLE handle, std::uintptr_t candidate)
 {
     return miscValidPtr(candidate) && miscRead<uint8_t>(handle, candidate) == offsets::TagProto;
@@ -3693,6 +4358,48 @@ std::string RBXClient::HandleMiscRequest(const std::string& operation, const std
         write_memory<std::uintptr_t>(node + g_tvalueValueOff, 0, handle);
         write_memory<uint32_t>(node + g_tvalueValueOff + g_tvalueTagOff, 0, handle);
         return "1";
+    }
+
+    if (operation == "scriptable") {
+        const std::vector<std::string> fields = miscFields(payload);
+        if (fields.size() < 3 || !miscValidId(fields[0]))
+            throw std::runtime_error("scriptable: invalid request");
+        const std::string& mode = fields[1];
+        const std::string& property = fields[2];
+        if ((mode != "get" && mode != "set") || property.empty() || property.size() > 128)
+            throw std::runtime_error("scriptable: invalid request");
+        if (mode == "set" && (fields.size() != 4 || (fields[3] != "0" && fields[3] != "1")))
+            throw std::runtime_error("scriptable: invalid state");
+        if (mode == "get" && fields.size() != 3)
+            throw std::runtime_error("scriptable: invalid request");
+
+        const std::uintptr_t pending = pendingTable("scriptable_pending");
+        const std::uintptr_t request = miscBridgeValue(handle, pending, fields[0], offsets::TagTable);
+        if (!miscIsTable(handle, request))
+            throw std::runtime_error("scriptable: pending entry not found");
+        const std::uintptr_t userdata = miscBridgeValue(handle, request, "instance", offsets::TagUserdata);
+        if (!miscValidPtr(userdata) || miscRead<uint8_t>(handle, userdata) != offsets::TagUserdata)
+            throw std::runtime_error("scriptable: Instance expected");
+        const std::uintptr_t instance = miscRead<std::uintptr_t>(handle, userdata + 0x10);
+        if (!miscValidPtr(instance))
+            throw std::runtime_error("scriptable: Instance unavailable");
+
+        const std::uintptr_t descriptor = miscFindPropertyDescriptor(handle, instance, property);
+        if (!descriptor)
+            return "0";
+
+        const std::uintptr_t flagsAddress = descriptor + offsets::PropertyDescriptorBitFlags;
+        const std::uint32_t current = miscRead<std::uint32_t>(handle, flagsAddress);
+        if (mode == "get")
+            return (current & 0x10u) ? "1" : "0";
+
+        const std::uint32_t updated = fields[3] == "1" ? (current | 0x10u) : (current & ~0x10u);
+        bool writeOk = true;
+        if (updated != current)
+            writeOk = write_memory<std::uint32_t>(flagsAddress, updated, handle);
+        if (!writeOk)
+            throw std::runtime_error("scriptable: flag write failed");
+        return (current & 0x10u) ? "1" : "0";
     }
 
     if (operation == "setreadonly_freeze_async") {
@@ -4448,23 +5155,10 @@ std::string RBXClient::HandleMiscRequest(const std::string& operation, const std
         if (!miscValidPtr(instance))
             throw std::runtime_error("getcallbackvalue: Instance unavailable");
 
-        std::vector<std::uintptr_t> candidates;
-        for (std::uintptr_t field = 0; field < 0x600; field += sizeof(std::uintptr_t)) {
-            const std::uintptr_t address = instance + field;
-            const std::uintptr_t value = miscRead<std::uintptr_t>(handle, address);
-            if (!miscValidPtr(value) || std::find(candidates.begin(), candidates.end(), value) != candidates.end())
-                continue;
-            if (miscRead<uint32_t>(handle, address + g_tvalueTagOff) != offsets::TValueFunctionTag)
-                continue;
-            if (miscRead<uint8_t>(handle, value) != offsets::TValueFunctionTag)
-                continue;
-            if (miscRead<uint8_t>(handle, value + offsets::ClosureIsC) != 0)
-                continue;
-            candidates.push_back(value);
-        }
-        if (candidates.size() != 1)
+        const std::uintptr_t closure = miscFindCallbackClosure(handle, state, instance);
+        if (!closure)
             return "0";
-        if (!miscReplaceField(handle, request, "callback", offsets::TValueFunctionTag, candidates[0]))
+        if (!miscReplaceField(handle, request, "callback", offsets::TValueFunctionTag, closure))
             return "0";
         return "1";
     }
@@ -5028,21 +5722,30 @@ T read_memory(std::uintptr_t address, HANDLE handle)
 template <typename T>
 bool write_memory(std::uintptr_t address, const T& value, HANDLE handle)
 {
-    SIZE_T bytesWritten;
-    DWORD oldProtection;
+    SIZE_T bytesWritten = 0;
+    SetLastError(0);
 
-    if (!VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(value), PAGE_READWRITE, &oldProtection)) {
+    // Fast path: write directly. Some Roblox images are MEM_MAPPED with
+    // PAGE_READWRITE already; VirtualProtectEx on those fails with error 87.
+    const NTSTATUS directStatus = NtWriteVirtualMemory(handle, reinterpret_cast<PVOID>(address), (PVOID)&value, sizeof(value), &bytesWritten);
+    if (directStatus == 0 && bytesWritten == sizeof(value))
+        return true;
+
+    DWORD oldProtection = 0;
+    if (!VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(value), PAGE_READWRITE, &oldProtection))
         return false;
-    }
 
-    if (NtWriteVirtualMemory(handle, reinterpret_cast<PVOID>(address), (PVOID)&value, sizeof(value), &bytesWritten) || bytesWritten != sizeof(value)) {
+    bytesWritten = 0;
+    SetLastError(0);
+    const NTSTATUS status = NtWriteVirtualMemory(handle, reinterpret_cast<PVOID>(address), (PVOID)&value, sizeof(value), &bytesWritten);
+    if (status != 0 || bytesWritten != sizeof(value)) {
+        VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(value), oldProtection, nullptr);
         return false;
     }
 
     DWORD d;
-    if (!VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(value), oldProtection, &d)) {
+    if (!VirtualProtectEx(handle, reinterpret_cast<LPVOID>(address), sizeof(value), oldProtection, &d))
         return false;
-    }
 
     return true;
 }
