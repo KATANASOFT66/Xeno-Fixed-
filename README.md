@@ -4,7 +4,7 @@
 
 # Xeno — Fixed
 
-*A KINDA maintained fork of Xeno. Original source by **Rizve**; fixes and improvements by **debug.lol** and **lol018319** (project starter).*
+*A  maintained fork of Xeno. Original source by **Rizve**; fixes and improvements by **debug.lol** and **lol018319** (project starter).*
 
 <img src="https://img.shields.io/badge/Xeno-Fork-4D6BFE?style=flat-square&logo=roblox&logoColor=white" />
 <img src="https://img.shields.io/badge/Fixed%20by-debug.lol%20%26%20lol018319-1f1f1f?style=flat-square&logo=github&logoColor=white" />
@@ -14,7 +14,7 @@
 
 ---
 
-A KINDA maintained fork of Xeno, fixed and improved by **debug.lol** and **lol018319**.
+A  maintained fork of Xeno, fixed and improved by **debug.lol** and **lol018319**.
 
 > Original source by **Rizve**.  
 > Fixes and improvements by **debug.lol** and **lol018319**.
