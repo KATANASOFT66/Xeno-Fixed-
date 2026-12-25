@@ -1,7 +1,7 @@
 # Xeno-Fixed Research Notes (2026-12-26)
 
 Target: Roblox `0.751.0.7511605` (x64), project `Xeno-Fixed-master\Xeno`.
-Luau sources copied from `D:\Xeno-fixed\luau-master`.
+Luau sources copied from `D:\Xeno-fixed\luau-master`. -- to make luau faster some edits i did
 
 ## Working / Deployed
 
